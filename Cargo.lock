@@ -828,7 +828,7 @@ name = "orb-pdf"
 version = "0.1.0"
 dependencies = [
  "cms",
- "const-oid 0.9.6",
+ "const-oid 0.10.3",
  "der 0.7.10",
  "ecdsa",
  "lopdf",
