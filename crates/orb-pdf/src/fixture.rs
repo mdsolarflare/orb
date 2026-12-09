@@ -758,6 +758,101 @@ pub fn generate_dynamic_xfa_form_pdf() -> Vec<u8> {
     out
 }
 
+/// Generates a deterministic 1-page flat/non-fillable PDF form (no AcroForm, no XFA)
+/// with printed lines, checkboxes, and radio circles for testing Freeform Fill & Overlay.
+pub fn generate_flat_form_pdf() -> Vec<u8> {
+    use lopdf::{Dictionary, Document, Object, Stream};
+
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let mut f1 = Dictionary::new();
+    f1.set("Type", Object::Name(b"Font".to_vec()));
+    f1.set("Subtype", Object::Name(b"Type1".to_vec()));
+    f1.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+    f1.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+    let f1_id = doc.add_object(Object::Dictionary(f1));
+
+    let mut f2 = Dictionary::new();
+    f2.set("Type", Object::Name(b"Font".to_vec()));
+    f2.set("Subtype", Object::Name(b"Type1".to_vec()));
+    f2.set("BaseFont", Object::Name(b"Helvetica-Bold".to_vec()));
+    f2.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+    let f2_id = doc.add_object(Object::Dictionary(f2));
+
+    let mut font_res = Dictionary::new();
+    font_res.set("F1", Object::Reference(f1_id));
+    font_res.set("F2", Object::Reference(f2_id));
+    let mut res = Dictionary::new();
+    res.set("Font", Object::Dictionary(font_res));
+    let res_id = doc.add_object(Object::Dictionary(res));
+
+    let ops = "\
+q 0.14 0.24 0.38 rg 48 708 516 42 re f Q\n\
+BT /F2 15 Tf 1 1 1 rg 1 0 0 1 62 724 Tm (Orb Visitor Intake Sheet \\(Flat PDF Form\\)) Tj ET\n\
+BT /F1 9.5 Tf 0.35 0.39 0.45 rg 1 0 0 1 48 686 Tm (Non-fillable flat PDF: use Orb Fill & Overlay to type text, dates, checkmarks, or whiteout directly on the page.) Tj ET\n\
+BT /F2 10.5 Tf 0.12 0.15 0.20 rg 1 0 0 1 48 646 Tm (Full Name:) Tj ET\n\
+q 0.60 0.65 0.72 RG 0.8 w 130 642 m 560 642 l S Q\n\
+BT /F2 10.5 Tf 0.12 0.15 0.20 rg 1 0 0 1 48 606 Tm (Date:) Tj ET\n\
+q 0.60 0.65 0.72 RG 0.8 w 130 602 m 320 602 l S Q\n\
+BT /F2 10.5 Tf 0.12 0.15 0.20 rg 1 0 0 1 48 560 Tm (Checklist:) Tj ET\n\
+q 0.35 0.40 0.48 RG 1.0 w 130 556 14 14 re S Q\n\
+BT /F1 10 Tf 0.15 0.18 0.24 rg 1 0 0 1 152 559 Tm (Photo ID verified) Tj ET\n\
+q 0.35 0.40 0.48 RG 1.0 w 130 530 14 14 re S Q\n\
+BT /F1 10 Tf 0.15 0.18 0.24 rg 1 0 0 1 152 533 Tm (NDA & safety briefing acknowledged) Tj ET\n\
+BT /F2 10.5 Tf 0.12 0.15 0.20 rg 1 0 0 1 48 486 Tm (Notes:) Tj ET\n\
+q 0.60 0.65 0.72 RG 0.8 w 48 390 516 86 re S Q\n"
+        .as_bytes()
+        .to_vec();
+
+    let mut cdict = Dictionary::new();
+    cdict.set("Length", Object::Integer(ops.len() as i64));
+    let content_id = doc.add_object(Object::Stream(Stream::new(cdict, ops)));
+
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]),
+    );
+    page.set("Resources", Object::Reference(res_id));
+    page.set("Contents", Object::Reference(content_id));
+    let page_id = doc.add_object(Object::Dictionary(page));
+
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Count", Object::Integer(1));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let mut info = Dictionary::new();
+    info.set(
+        "Title",
+        Object::String(
+            b"Orb Visitor Intake Sheet (Flat PDF Form)".to_vec(),
+            lopdf::StringFormat::Literal,
+        ),
+    );
+    let info_id = doc.add_object(Object::Dictionary(info));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    let catalog_id = doc.add_object(Object::Dictionary(catalog));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    doc.trailer.set("Info", Object::Reference(info_id));
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save flat form fixture");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1107,7 +1107,7 @@ fn detect_on_state(
     }
 }
 
-fn extract_rect(doc: &Document, dict: &Dictionary) -> Option<[f32; 4]> {
+pub(crate) fn extract_rect(doc: &Document, dict: &Dictionary) -> Option<[f32; 4]> {
     let arr = resolve_dict_array(doc, dict, b"Rect")?;
     if arr.len() < 4 {
         return None;
@@ -2463,7 +2463,7 @@ fn flatten_page_widgets(
     }
 }
 
-fn resolve_page_resources(doc: &Document, mut oid: ObjectId) -> Dictionary {
+pub(crate) fn resolve_page_resources(doc: &Document, mut oid: ObjectId) -> Dictionary {
     for _ in 0..16 {
         let Ok(dict) = doc.get_dictionary(oid) else {
             break;
@@ -3138,7 +3138,7 @@ pub(crate) fn estimate_text_width(text: &str, font_size: f32, is_mono: bool) -> 
     total
 }
 
-fn circle_path(cx: f32, cy: f32, r: f32, k: f32) -> String {
+pub(crate) fn circle_path(cx: f32, cy: f32, r: f32, k: f32) -> String {
     format!(
         "{:.2} {:.2} m\n\
          {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n\

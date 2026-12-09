@@ -3,6 +3,7 @@ import init, {
   create_blank_document,
   export_ir_to_docx,
   export_ir_to_markdown,
+  export_pdf_edits,
   export_pdf_forms,
   export_pdf_forms_flattened,
   generate_sample,
@@ -16,7 +17,9 @@ import type {
   EditOperation,
   FormFieldUpdate,
   OpenedDocument,
+  PdfExportMode,
   PdfInspection,
+  PdfOverlay,
   SampleDescriptor,
 } from '../types';
 
@@ -43,6 +46,13 @@ export type WorkerPayload =
       method: 'exportPdfFormsFlattened';
       rawPdf: Uint8Array;
       updates: FormFieldUpdate[];
+    }
+  | {
+      method: 'exportPdfEdits';
+      rawPdf: Uint8Array;
+      updates: FormFieldUpdate[];
+      overlays: PdfOverlay[];
+      mode: PdfExportMode;
     }
   | {
       method: 'reverifyPdf';
@@ -122,6 +132,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         break;
       case 'exportPdfFormsFlattened':
         result = export_pdf_forms_flattened(req.rawPdf, JSON.stringify(req.updates));
+        break;
+      case 'exportPdfEdits':
+        result = export_pdf_edits(
+          req.rawPdf,
+          JSON.stringify(req.updates),
+          JSON.stringify(req.overlays),
+          req.mode,
+        );
         break;
       case 'reverifyPdf':
         result = reverify_pdf(

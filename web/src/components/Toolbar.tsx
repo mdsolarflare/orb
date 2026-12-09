@@ -266,7 +266,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({
       </div>
 
       <div className="orb-toolbar-group right">
-        {doc?.kind === 'pdf' && doc.inspection.hasForms && onExportPdf && (
+        {doc?.kind === 'pdf' && onExportPdf && (
           <div ref={exportMenuRef} className="orb-split-menu">
             <div className="orb-split-btn">
               <button

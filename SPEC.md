@@ -12,7 +12,7 @@ Orb is a client-side office document viewer and editor designed for long-term fo
 | Format / Flow | View | Edit | Export / Save | Specialized Features |
 | --- | --- | --- | --- | --- |
 | **New Document** *(Specified)* | Opens directly into canonical IR document editor | Rich minimalist top-menu & formatting-bar editing over `orb-ir` | `.docx`, `.md` | Blank document creation from home screen (`WelcomeStage`) or `File -> New Document`, inline title rename, print |
-| **PDF** (`.pdf`) | Paginated HiDPI canvas + selectable text layer, zoom, outline | Interactive AcroForm (`Tx`, `Btn`, `Ch`) and **Dynamic XFA** (`<template>` + `<xfa:datasets>`) forms | Editable incremental-update `.pdf` & flattened read-only `.pdf` | Digital signature inspection, cryptographic verification, session PEM root trust, owner-password unlock |
+| **PDF** (`.pdf`) | Paginated HiDPI canvas + selectable text layer, zoom, outline | Interactive AcroForm (`Tx`, `Btn`, `Ch`), **Dynamic XFA** (`<template>` + `<xfa:datasets>`), and freeform **Fill & Overlay** (Text, Date, Checkmark, Cross, Dot, Whiteout) | Editable incremental-update `.pdf` & flattened read-only `.pdf` | Digital signature inspection, cryptographic verification, session PEM root trust, owner-password unlock |
 | **Word OOXML** (`.docx`) | Canonical IR sheet view, zoom, outline | Inline block, heading, list, code, and table-cell IR editing (upgrading to top-menu editor) | `.docx`, `.md` | Styles, numbering/lists, tables, hyperlinks, footnotes, embedded media |
 | **Word Binary** (`.doc`) | Canonical IR sheet view, zoom, outline | Inline block, heading, list, code, and table-cell IR editing (upgrading to top-menu editor) | `.docx`, `.md` | Word 97–2003 OLE2/CFB decoding (`FIB`, `Clx`, `STSH`, `CHPX`/`PAPX`, `SummaryInformation`) |
 | **Markdown** (`.md`) | Reading, Split, and Source views, live outline | Live source editing with debounced WASM preview | `.md`, `.docx` | CommonMark + GFM (tables, task lists, strikethrough, footnotes) |
@@ -27,16 +27,16 @@ Orb separates platform-agnostic document processing (Rust) from presentation (Re
 - `crates/orb-md` — CommonMark + GFM parser and serializer mapping to/from `orb-ir`.
 - `crates/orb-docx` — Pure-Rust OOXML (`.docx`) reader and writer (including embedded `word/media/*` assets) mapping to/from `orb-ir`.
 - `crates/orb-doc` — Pure-Rust OLE2 Compound File Binary / MS-DOC (`.doc`) binary parser and deterministic Word 97–2003 fixture generator.
-- `crates/orb-pdf` — PDF metadata/outline inspector, AcroForm and Dynamic XFA parser, spec-compliant incremental-update form writer (with `/AP /N` appearance stream generation and `<xfa:datasets>` XML updating), flattened PDF exporter, CMS/PKCS#7 + X.509 cryptographic signature verifier, and deterministic signed AcroForm fixture generator.
+- `crates/orb-pdf` — PDF metadata/outline inspector, AcroForm, Dynamic XFA, and freeform **Fill & Overlay** (`orb-pdf::overlay`) parser/writer, spec-compliant incremental-update form & overlay exporter (with upright `/AP /N` appearance stream generation and `<xfa:datasets>` XML updating), flattened PDF exporter, CMS/PKCS#7 + X.509 cryptographic signature verifier, and deterministic AcroForm, Dynamic XFA, and flat PDF fixture generators.
 - `crates/orb-engine` — Unified document facade: magic-byte format detection, document opening, blank document creation (`new_document` / `create_blank_document`), edit/export dispatch, and built-in verification sample fixtures.
 - `crates/orb-wasm` — Thin `wasm-bindgen` transport layer exposing `orb-engine` to the Web Worker. Target-scoped `wasm32` dependencies (`getrandom` `js`/`wasm_js`) and `.cargo/config.toml` (`getrandom_backend="wasm_js"`) remain isolated from core crates.
 
 ### 2.2 Web Frontend (`pnpm` + Vite + React + TypeScript)
 
 - `web/src/worker/` — Dedicated ES module Web Worker (`orb.worker.ts`) and typed RPC client (`client.ts`) hosting `orb-wasm` off the main thread.
-- `web/src/adapters/pdf/` — Swappable `PdfPageRenderer` interface, PDF-to-viewport coordinate projection (`pdfRectToViewport`), and `PdfJsPageRenderer` using a locally bundled `pdf.worker.min.mjs`.
+- `web/src/adapters/pdf/` — Swappable `PdfPageRenderer` interface, bidirectional PDF/viewport coordinate projection (`pdfRectToViewport` / `viewportRectToPdf`), and `PdfJsPageRenderer` using a locally bundled `pdf.worker.min.mjs`.
 - `web/src/theme/` — 6-color `ThemeRegistry` (`themes.ts`), OKLCH `color-mix()` derived token sheet (`tokens.css`), and `ThemeProvider.tsx` (`System` / `Light` / `Dark`).
-- `web/src/components/` — App shell (`Toolbar`, `WelcomeStage`, `OutlineSidebar`, `InspectorSidebar`), top-of-screen document editor chrome (menu bar + minimalist formatting bar), `DocumentIrView` (view + document editor), `MarkdownWorkspace`, `PdfWorkspace` (HiDPI canvas + text layer + interactive AcroForm & signature hotspot overlay), and `XfaFormWorkspace` (interactive Dynamic XFA form sheet with raw-page switcher).
+- `web/src/components/` — App shell (`Toolbar`, `WelcomeStage`, `OutlineSidebar`, `InspectorSidebar`), top-of-screen document editor chrome (menu bar + minimalist formatting bar), `DocumentIrView` (view + document editor), `MarkdownWorkspace`, `PdfWorkspace` (HiDPI canvas + text layer + interactive AcroForm, Fill & Overlay `PdfOverlayBar`/`PdfOverlayLayer`, and signature hotspot layers), and `XfaFormWorkspace` (interactive Dynamic XFA form sheet with raw-page switcher).
 
 ### 2.3 Format Detection
 
@@ -51,7 +51,7 @@ Files are classified by header magic bytes before falling back to extension:
 
 ### 3.1 PDF (`orb-pdf` + `PdfPageRenderer`)
 
-- **Rendering:** Delegated via `PdfPageRenderer` (`pdfjs-dist` with `AnnotationMode.DISABLE`) so Orb's Rust-backed AcroForm overlay is the single source of interactive form state.
+- **Rendering:** Delegated via `PdfPageRenderer` (`pdfjs-dist` with `AnnotationMode.DISABLE`) so Orb's Rust-backed AcroForm and Fill & Overlay layers are the single source of interactive form/overlay state without double-drawn annotation ghosts.
 - **Digital Signatures (`orb-pdf::signature`, `orb-pdf::trust`):**
   - Discovers `/Sig` dictionaries via page widget `/Annots`, `/AcroForm /Fields`, and indirect `/Type /Sig` fallback scan.
   - Trims zero-padded `/Contents` using ASN.1 DER outer TLV framing and decodes CMS `ContentInfo` -> `SignedData` and embedded X.509 certificate chains.
@@ -70,7 +70,11 @@ Files are classified by header magic bytes before falling back to extension:
   - Emits `PDF_XFA_DYNAMIC` info diagnostic when parsed without AcroForm fields and renders an interactive `XfaFormWorkspace` with a raw-page preview toggle.
   - **Editable Export:** Mutates `<xfa:datasets><xfa:data>` XML cleanly (creating a `datasets` packet if missing) and appends a spec-compliant incremental update (supporting classic xref, XRef streams, and owner-encrypted XFA PDFs).
   - **Flattened Export:** Renders filled XFA sections, text, checkboxes, radio groups, comb cells, and selections into a standalone multi-page standard PDF readable in any PDF viewer.
-- **Flat / Non-Fillable PDFs (Future):** Freeform Fill & Overlay (placing arbitrary text or marks onto flat PDFs without AcroForm/XFA fields) is not yet implemented and may be added in a future release.
+- **Freeform Fill & Overlay (`orb-pdf::overlay`):**
+  - Works on flat/non-fillable PDFs as well as alongside interactive AcroForm PDFs via `export_pdf_edits`, supporting **Text**, **Date**, **Checkmark**, **Cross**, **Dot**, and **Whiteout** overlays with configurable Standard-14 font (`Helvetica`, `Times`, `Courier`), bold toggle, size (`8–48pt`), and ink color (`Black`, `Blue`, `Red`).
+  - Uses exact inverse coordinate projection (`viewportRectToPdf`) across `/CropBox` and `/Rotate` (0°/90°/180°/270°), direct pointer drag/resize, keyboard nudging (`Arrow` / `Shift+Arrow`), and unified Undo/Redo history with AcroForm edits.
+  - **Editable Export:** Appends standard PDF annotations (`/FreeText`, `/Stamp`, `/Square`) with upright `/AP /N` Form XObject streams (compensated for page `/Rotate`) and `/OrbOverlay` round-trip metadata in a spec-compliant incremental update, preserving existing `/Link`, widget, and signature annotations (and re-encrypting appended objects on owner-encrypted PDFs).
+  - **Flattened Export:** Removes `/OrbOverlay` annotations and permanently bakes overlays into each page's `/Resources /XObject` and `/Contents` wrapped in `q ... Q` with whiteout masks drawn underneath ink overlays so every viewer renders them identically.
 
 ### 3.2 Microsoft Word (`.docx` and `.doc`)
 

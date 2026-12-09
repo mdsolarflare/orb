@@ -9,6 +9,8 @@ import type {
   FormFieldValue,
   PdfFormField,
   PdfInspection,
+  PdfOverlay,
+  PdfOverlayTool,
   PdfPageMetrics,
   PdfSignatureReport,
 } from '../types';
@@ -17,12 +19,16 @@ import {
   isDynamicXfaInspection,
   resolveChoiceOptions,
 } from '../utils/pdfForms';
+import type { OverlayDefaultStyle } from '../utils/pdfOverlays';
+import { PdfOverlayBar } from './PdfOverlayBar';
+import { PdfOverlayLayer } from './PdfOverlayLayer';
 import { XfaFormWorkspace } from './XfaFormWorkspace';
 
 export interface FocusFieldRequest {
   fieldId: string;
   pageIndex: number;
   nonce: number;
+  kind?: 'field' | 'overlay';
 }
 
 interface PdfWorkspaceProps {
@@ -35,6 +41,21 @@ interface PdfWorkspaceProps {
   dirtyFields: Set<string>;
   highlightFields: boolean;
   activeFieldName: string | null;
+  overlays: PdfOverlay[];
+  activeOverlayTool: PdfOverlayTool;
+  selectedOverlayId: string | null;
+  overlayDefaultStyle: OverlayDefaultStyle;
+  onOverlayToolChange: (tool: PdfOverlayTool) => void;
+  onOverlayDefaultStyleChange: (patch: Partial<OverlayDefaultStyle>) => void;
+  onSelectOverlay: (id: string | null) => void;
+  onAddOverlay: (overlay: PdfOverlay) => void;
+  onUpdateOverlay: (
+    id: string,
+    patch: Partial<PdfOverlay>,
+    options?: { recordHistory?: boolean; coalesceKey?: string },
+  ) => void;
+  onDeleteOverlay: (id: string) => void;
+  onDuplicateOverlay: (id: string) => void;
   onFieldChange: (fieldName: string, value: FormFieldValue) => void;
   onActiveFieldChange: (fieldName: string | null) => void;
   onVisiblePageChange: (pageIndex: number) => void;
@@ -47,6 +68,17 @@ interface PdfPageCanvasProps {
   metrics: PdfPageMetrics;
   scale: number;
   fields: PdfFormField[];
+  overlays: PdfOverlay[];
+  activeOverlayTool: PdfOverlayTool;
+  selectedOverlayId: string | null;
+  overlayDefaultStyle: OverlayDefaultStyle;
+  onSelectOverlay: (id: string | null) => void;
+  onAddOverlay: (overlay: PdfOverlay) => void;
+  onUpdateOverlay: (
+    id: string,
+    patch: Partial<PdfOverlay>,
+    options?: { recordHistory?: boolean; coalesceKey?: string },
+  ) => void;
   signatures: PdfSignatureReport[];
   formValues: Record<string, FormFieldValue>;
   dirtyFields: Set<string>;
@@ -64,6 +96,13 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
   metrics,
   scale,
   fields,
+  overlays,
+  activeOverlayTool,
+  selectedOverlayId,
+  overlayDefaultStyle,
+  onSelectOverlay,
+  onAddOverlay,
+  onUpdateOverlay,
   signatures,
   formValues,
   dirtyFields,
@@ -548,6 +587,18 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
         })}
       </div>
 
+      <PdfOverlayLayer
+        metrics={metrics}
+        scale={scale}
+        overlays={overlays}
+        activeTool={activeOverlayTool}
+        selectedOverlayId={selectedOverlayId}
+        defaultStyle={overlayDefaultStyle}
+        onSelectOverlay={onSelectOverlay}
+        onAddOverlay={onAddOverlay}
+        onUpdateOverlay={onUpdateOverlay}
+      />
+
       <span className="orb-pdf-page-num">Page {metrics.pageIndex + 1}</span>
     </div>
   );
@@ -563,6 +614,17 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
   dirtyFields,
   highlightFields,
   activeFieldName,
+  overlays,
+  activeOverlayTool,
+  selectedOverlayId,
+  overlayDefaultStyle,
+  onOverlayToolChange,
+  onOverlayDefaultStyleChange,
+  onSelectOverlay,
+  onAddOverlay,
+  onUpdateOverlay,
+  onDeleteOverlay,
+  onDuplicateOverlay,
   onFieldChange,
   onActiveFieldChange,
   onVisiblePageChange,
@@ -627,10 +689,26 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
   useEffect(() => {
     if (!focusFieldRequest || lastFocusNonceRef.current === focusFieldRequest.nonce) return;
     lastFocusNonceRef.current = focusFieldRequest.nonce;
+    const isOverlayReq = focusFieldRequest.kind === 'overlay';
     if (isDynamicXfa) {
-      setXfaViewMode('form');
+      setXfaViewMode(isOverlayReq ? 'raw' : 'form');
     }
     const focusNow = () => {
+      if (isOverlayReq) {
+        const inputEl = document.getElementById(
+          `pdf-overlay-input-${focusFieldRequest.fieldId}`,
+        ) as HTMLElement | null;
+        const boxEl = document.getElementById(
+          `pdf-overlay-${focusFieldRequest.fieldId}`,
+        ) as HTMLElement | null;
+        const target = inputEl ?? boxEl;
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+          if (inputEl) inputEl.focus({ preventScroll: true });
+          return true;
+        }
+        return false;
+      }
       const targetInput = document.getElementById(
         `pdf-field-${focusFieldRequest.fieldId}`,
       ) as HTMLElement | null;
@@ -693,6 +771,21 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
     return map;
   }, [inspection.formFields]);
 
+  const overlaysByPage = useMemo(() => {
+    const map = new Map<number, PdfOverlay[]>();
+    for (const ov of overlays) {
+      const list = map.get(ov.pageIndex) ?? [];
+      list.push(ov);
+      map.set(ov.pageIndex, list);
+    }
+    return map;
+  }, [overlays]);
+
+  const selectedOverlay = useMemo(
+    () => (selectedOverlayId ? (overlays.find((o) => o.id === selectedOverlayId) ?? null) : null),
+    [overlays, selectedOverlayId],
+  );
+
   const registerPageEl = (pageIndex: number, el: HTMLDivElement | null) => {
     if (el) {
       pageElsRef.current.set(pageIndex, el);
@@ -702,6 +795,7 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
   };
 
   const scale = zoom * 1.15;
+  const showingPdfPages = !isDynamicXfa || xfaViewMode === 'raw';
 
   return (
     <>
@@ -738,17 +832,38 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
         </div>
       )}
 
-      {inspection.hasSignatures && dirtyFields.size > 0 && (
+      {showingPdfPages && (
+        <PdfOverlayBar
+          activeTool={activeOverlayTool}
+          onToolChange={onOverlayToolChange}
+          defaultStyle={overlayDefaultStyle}
+          onDefaultStyleChange={onOverlayDefaultStyleChange}
+          selectedOverlay={selectedOverlay}
+          onUpdateSelected={(patch) => {
+            if (selectedOverlay) {
+              onUpdateOverlay(selectedOverlay.id, patch, { recordHistory: true });
+            }
+          }}
+          onDuplicateSelected={() => {
+            if (selectedOverlay) onDuplicateOverlay(selectedOverlay.id);
+          }}
+          onDeleteSelected={() => {
+            if (selectedOverlay) onDeleteOverlay(selectedOverlay.id);
+          }}
+          overlayCount={overlays.length}
+        />
+      )}
+
+      {inspection.hasSignatures && (dirtyFields.size > 0 || overlays.length > 0) && (
         <div className="orb-banner warning" role="status">
           <span>
-            Form fields modified on a signed PDF ({dirtyFields.size} edited). Saving an editable
-            PDF appends an incremental update that preserves original signature bytes while marking
-            post-signing changes.
+            Edits made on a signed PDF. Saving an editable PDF appends an incremental update that
+            preserves original signature bytes while marking post-signing changes.
           </span>
         </div>
       )}
 
-      {renderError && (!isDynamicXfa || xfaViewMode === 'raw') && (
+      {renderError && showingPdfPages && (
         <div className="orb-banner danger" role="alert">
           <span>PDF renderer error: {renderError}</span>
         </div>
@@ -777,6 +892,13 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
                 metrics={metrics}
                 scale={scale}
                 fields={fieldsByPage.get(metrics.pageIndex) ?? []}
+                overlays={overlaysByPage.get(metrics.pageIndex) ?? []}
+                activeOverlayTool={activeOverlayTool}
+                selectedOverlayId={selectedOverlayId}
+                overlayDefaultStyle={overlayDefaultStyle}
+                onSelectOverlay={onSelectOverlay}
+                onAddOverlay={onAddOverlay}
+                onUpdateOverlay={onUpdateOverlay}
                 signatures={inspection.signatures}
                 formValues={formValues}
                 dirtyFields={dirtyFields}

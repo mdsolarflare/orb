@@ -1,5 +1,6 @@
 pub mod fixture;
 pub mod forms;
+pub mod overlay;
 pub mod signature;
 pub mod trust;
 pub mod xfa;
@@ -12,6 +13,9 @@ use thiserror::Error;
 pub use forms::{
     FormChoiceOption, FormFieldType, FormFieldUpdate, FormFieldValue, PdfExportMode, PdfFormField,
     PdfPageMetrics, TextFieldAlign, apply_form_updates, export_pdf_with_mode, flatten_form_pdf,
+};
+pub use overlay::{
+    PdfOverlay, PdfOverlayColor, PdfOverlayFont, PdfOverlayKind, export_pdf_edits,
 };
 pub use signature::{
     CertificateInfo, CoverageStatus, IntegrityStatus, PdfSignatureReport,
@@ -54,6 +58,7 @@ pub struct PdfInspection {
     pub outline: Vec<PdfOutlineItem>,
     pub form_fields: Vec<PdfFormField>,
     pub xfa_form: Option<XfaFormDocument>,
+    pub overlays: Vec<PdfOverlay>,
     pub signatures: Vec<PdfSignatureReport>,
     pub has_signatures: bool,
     pub has_forms: bool,
@@ -105,6 +110,7 @@ pub fn inspect_pdf(
     let pages = forms::extract_page_metrics(&doc);
     let outline = extract_outline(&doc);
     let form_fields = forms::extract_form_fields(&doc, &pages);
+    let overlays = overlay::extract_overlays(&doc, &pages);
     let signatures = signature::inspect_signatures(raw_bytes, &doc, &pages, trust_provider);
 
     let has_signatures = !signatures.is_empty();
@@ -176,6 +182,7 @@ pub fn inspect_pdf(
         outline,
         form_fields,
         xfa_form,
+        overlays,
         signatures,
         has_signatures,
         has_forms,

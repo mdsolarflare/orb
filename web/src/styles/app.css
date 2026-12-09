@@ -1719,6 +1719,329 @@ textarea {
   font-size: 12px;
 }
 
+/* Freeform PDF Fill & Overlay Bar & Page Layer */
+.orb-overlay-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  background: var(--orb-surface-1);
+  border-bottom: 1px solid var(--orb-border-subtle);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.orb-overlay-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.orb-overlay-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--orb-border);
+  margin: 0 2px;
+}
+
+.orb-overlay-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--orb-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--orb-ink-secondary);
+  font-family: var(--orb-font-ui);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background var(--orb-transition), border-color var(--orb-transition), color var(--orb-transition);
+}
+
+.orb-overlay-tool-btn:hover {
+  background: var(--orb-surface-2);
+  color: var(--orb-ink);
+}
+
+.orb-overlay-tool-btn.is-active {
+  background: var(--orb-accent-soft);
+  border-color: var(--orb-accent-border);
+  color: var(--orb-accent-strong);
+}
+
+.orb-overlay-tool-glyph {
+  font-size: 12px;
+  line-height: 1;
+}
+
+.orb-overlay-select {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: var(--orb-radius-sm);
+  border: 1px solid var(--orb-border);
+  background: var(--orb-base);
+  color: var(--orb-ink);
+  font-family: var(--orb-font-ui);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.orb-overlay-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: var(--orb-radius-sm);
+  border: 1px solid var(--orb-border);
+  background: var(--orb-base);
+  color: var(--orb-ink);
+  font-family: var(--orb-font-ui);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--orb-transition), border-color var(--orb-transition);
+}
+
+.orb-overlay-mini-btn:hover {
+  background: var(--orb-surface-2);
+}
+
+.orb-overlay-mini-btn.is-active {
+  background: var(--orb-accent-soft);
+  border-color: var(--orb-accent);
+  color: var(--orb-accent-strong);
+}
+
+.orb-overlay-mini-btn.danger {
+  color: var(--orb-danger);
+  border-color: var(--orb-danger-border);
+}
+
+.orb-overlay-mini-btn.danger:hover {
+  background: var(--orb-danger-soft);
+}
+
+.orb-overlay-size-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.orb-overlay-size-val {
+  min-width: 34px;
+  text-align: center;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--orb-ink-secondary);
+}
+
+.orb-overlay-colors {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+}
+
+.orb-overlay-color-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--orb-border);
+  background: var(--orb-base);
+  cursor: pointer;
+}
+
+.orb-overlay-color-btn.is-active {
+  border-color: var(--orb-accent);
+  box-shadow: 0 0 0 2px var(--orb-accent-soft);
+}
+
+.orb-overlay-swatch {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  display: block;
+}
+
+.orb-overlay-color-btn.color-black .orb-overlay-swatch {
+  background: var(--orb-ink);
+}
+
+[data-orb-scheme='dark'] .orb-overlay-color-btn.color-black .orb-overlay-swatch {
+  background: var(--orb-base);
+  box-shadow: inset 0 0 0 1px var(--orb-border-strong);
+}
+
+.orb-overlay-color-btn.color-blue .orb-overlay-swatch {
+  background: var(--orb-accent);
+}
+
+.orb-overlay-color-btn.color-red .orb-overlay-swatch {
+  background: var(--orb-danger);
+}
+
+.orb-overlay-hint {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--orb-ink-muted);
+}
+
+.orb-pdf-overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.orb-pdf-overlay-layer.is-placing {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+
+.orb-pdf-overlay-layer.is-placing.is-text-cursor {
+  cursor: text;
+}
+
+.orb-pdf-overlay-item {
+  position: absolute;
+  pointer-events: auto;
+  box-sizing: border-box;
+  border: 1px dashed transparent;
+  border-radius: 2px;
+  user-select: none;
+}
+
+.orb-pdf-overlay-item:hover {
+  border-color: var(--orb-accent-border);
+}
+
+.orb-pdf-overlay-item.is-selected {
+  border: 1.5px solid var(--orb-accent);
+  box-shadow: 0 0 0 2px var(--orb-accent-soft);
+}
+
+.orb-pdf-overlay-item.ink-black {
+  color: var(--orb-ink);
+}
+
+[data-orb-scheme='dark'] .orb-pdf-overlay-item.ink-black {
+  color: var(--orb-base);
+}
+
+.orb-pdf-overlay-item.ink-blue {
+  color: var(--orb-accent);
+}
+
+.orb-pdf-overlay-item.ink-red {
+  color: var(--orb-danger);
+}
+
+.orb-pdf-overlay-item.is-text {
+  background: transparent;
+}
+
+.orb-pdf-overlay-item.is-text.is-selected,
+.orb-pdf-overlay-item.is-text:hover {
+  background: color-mix(in oklch, var(--orb-accent) 6%, transparent);
+}
+
+.orb-overlay-drag-grip {
+  position: absolute;
+  top: -11px;
+  left: -1px;
+  width: 28px;
+  height: 11px;
+  border-radius: 3px 3px 0 0;
+  background: var(--orb-accent);
+  cursor: grab;
+  opacity: 0;
+  transition: opacity var(--orb-transition);
+}
+
+.orb-pdf-overlay-item.is-text:hover .orb-overlay-drag-grip,
+.orb-pdf-overlay-item.is-text.is-selected .orb-overlay-drag-grip {
+  opacity: 1;
+}
+
+.orb-overlay-drag-grip:active {
+  cursor: grabbing;
+}
+
+.orb-overlay-textarea {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  resize: none;
+  overflow: hidden;
+  line-height: 1.24;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.orb-pdf-overlay-item.is-mark {
+  cursor: grab;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.orb-pdf-overlay-item.is-mark:active {
+  cursor: grabbing;
+}
+
+.orb-overlay-mark-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.orb-pdf-overlay-whiteout {
+  background: var(--orb-base);
+  border: 1px dashed var(--orb-border);
+  cursor: grab;
+}
+
+[data-orb-scheme='dark'] .orb-pdf-overlay-whiteout {
+  background: var(--orb-ink);
+}
+
+.orb-pdf-overlay-whiteout:active {
+  cursor: grabbing;
+}
+
+.orb-overlay-resize-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--orb-accent);
+  border: 1.5px solid var(--orb-base);
+  cursor: nwse-resize;
+}
+
+.orb-inspector-section-heading {
+  font-size: 11px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--orb-ink-muted);
+  margin: 12px 0 6px;
+}
+
 @media (max-width: 920px) {
   .orb-sidebar,
   .orb-inspector {

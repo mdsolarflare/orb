@@ -1,5 +1,5 @@
 use orb_ir::{DocumentIr, EditOperation};
-use orb_pdf::FormFieldUpdate;
+use orb_pdf::{FormFieldUpdate, PdfExportMode, PdfOverlay};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
@@ -79,6 +79,25 @@ pub fn export_pdf_forms_flattened(raw_pdf: &[u8], updates_json: &str) -> Result<
     let updates: Vec<FormFieldUpdate> =
         serde_json::from_str(updates_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
     orb_engine::export_pdf_forms_flattened(raw_pdf, &updates)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn export_pdf_edits(
+    raw_pdf: &[u8],
+    updates_json: &str,
+    overlays_json: &str,
+    mode: &str,
+) -> Result<Vec<u8>, JsValue> {
+    let updates: Vec<FormFieldUpdate> =
+        serde_json::from_str(updates_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let overlays: Vec<PdfOverlay> =
+        serde_json::from_str(overlays_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    let export_mode = match mode {
+        "flattened" => PdfExportMode::Flattened,
+        _ => PdfExportMode::Incremental,
+    };
+    orb_engine::export_pdf_edits(raw_pdf, &updates, &overlays, export_mode)
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 

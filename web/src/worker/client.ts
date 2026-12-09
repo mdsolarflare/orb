@@ -3,7 +3,9 @@ import type {
   EditOperation,
   FormFieldUpdate,
   OpenedDocument,
+  PdfExportMode,
   PdfInspection,
+  PdfOverlay,
   SampleDescriptor,
 } from '../types';
 import type { GeneratedSamplePayload, WorkerPayload, WorkerResponse } from './orb.worker';
@@ -104,6 +106,21 @@ class OrbWorkerClient {
 
   exportPdfFormsFlattened(rawPdf: Uint8Array, updates: FormFieldUpdate[]): Promise<Uint8Array> {
     return this.call<Uint8Array>({ method: 'exportPdfFormsFlattened', rawPdf, updates });
+  }
+
+  exportPdfEdits(
+    rawPdf: Uint8Array,
+    updates: FormFieldUpdate[],
+    overlays: PdfOverlay[],
+    mode: PdfExportMode,
+  ): Promise<Uint8Array> {
+    return this.call<Uint8Array>({
+      method: 'exportPdfEdits',
+      rawPdf,
+      updates,
+      overlays,
+      mode,
+    });
   }
 
   reverifyPdf(

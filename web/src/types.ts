@@ -322,6 +322,23 @@ export interface XfaFormDocument {
   fields: XfaField[];
 }
 
+export type PdfOverlayKind = 'text' | 'checkmark' | 'cross' | 'dot' | 'whiteout';
+export type PdfOverlayFont = 'helvetica' | 'times' | 'courier';
+export type PdfOverlayColor = 'black' | 'blue' | 'red';
+export type PdfOverlayTool = 'select' | 'text' | 'date' | 'checkmark' | 'cross' | 'dot' | 'whiteout';
+
+export interface PdfOverlay {
+  id: string;
+  pageIndex: number;
+  kind: PdfOverlayKind;
+  rect: [number, number, number, number];
+  text: string;
+  fontSize: number;
+  font: PdfOverlayFont;
+  bold: boolean;
+  color: PdfOverlayColor;
+}
+
 export interface PdfInspection {
   title?: string | null;
   author?: string | null;
@@ -332,6 +349,7 @@ export interface PdfInspection {
   outline: PdfOutlineItem[];
   formFields: PdfFormField[];
   xfaForm?: XfaFormDocument | null;
+  overlays: PdfOverlay[];
   signatures: PdfSignatureReport[];
   hasSignatures: boolean;
   hasForms: boolean;

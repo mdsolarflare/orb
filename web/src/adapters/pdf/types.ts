@@ -96,3 +96,64 @@ export function pdfRectToViewport(
     height: Math.max(4, (vy2 - vy1) * scale),
   };
 }
+
+/**
+ * Inverse of `pdfRectToViewport`: converts a CSS viewport rectangle (origin top-left)
+ * back into PDF user-space `[x1, y1, x2, y2]` (origin bottom-left), preserving exact
+ * alignment across `/CropBox` offsets, zoom scales, and 0/90/180/270 degree rotations.
+ */
+export function viewportRectToPdf(
+  vp: ViewportRect,
+  page: PdfPageMetrics,
+  scale: number,
+): [number, number, number, number] {
+  const safeScale = scale > 0 ? scale : 1;
+  const [cx1, cy1, cx2, cy2] = page.cropBox;
+  const boxW = cx2 - cx1;
+  const boxH = cy2 - cy1;
+  const rot = ((page.rotation % 360) + 360) % 360;
+
+  const vx1 = vp.left / safeScale;
+  const vx2 = (vp.left + vp.width) / safeScale;
+  const vy1 = vp.top / safeScale;
+  const vy2 = (vp.top + vp.height) / safeScale;
+
+  let rx1: number;
+  let ry1: number;
+  let rx2: number;
+  let ry2: number;
+
+  switch (rot) {
+    case 90:
+      rx1 = cx1 + vy1;
+      rx2 = cx1 + vy2;
+      ry1 = cy1 + vx1;
+      ry2 = cy1 + vx2;
+      break;
+    case 180:
+      rx1 = cx2 - vx2;
+      rx2 = cx2 - vx1;
+      ry1 = cy1 + vy1;
+      ry2 = cy1 + vy2;
+      break;
+    case 270:
+      rx1 = cx1 + boxW - vy2;
+      rx2 = cx1 + boxW - vy1;
+      ry1 = cy2 - vx2;
+      ry2 = cy2 - vx1;
+      break;
+    default:
+      rx1 = cx1 + vx1;
+      rx2 = cx1 + vx2;
+      ry1 = cy1 + boxH - vy2;
+      ry2 = cy1 + boxH - vy1;
+      break;
+  }
+
+  return [
+    Math.min(rx1, rx2),
+    Math.min(ry1, ry2),
+    Math.max(rx1, rx2),
+    Math.max(ry1, ry2),
+  ];
+}

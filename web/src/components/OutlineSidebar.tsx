@@ -4,12 +4,14 @@ import { groupInspectionFormFields, isDynamicXfaInspection } from '../utils/pdfF
 
 interface OutlineSidebarProps {
   document: OpenedDocument;
+  overlayCount?: number;
   onJumpToBlock: (blockId: string) => void;
   onJumpToPage: (pageIndex: number) => void;
 }
 
 export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
   document: doc,
+  overlayCount = 0,
   onJumpToBlock,
   onJumpToPage,
 }) => {
@@ -110,6 +112,12 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
               <dd>{doc.inspection.signatures.length}</dd>
               <dt>Form Fields</dt>
               <dd>{groupInspectionFormFields(doc.inspection).length}</dd>
+              {overlayCount > 0 && (
+                <>
+                  <dt>Overlays</dt>
+                  <dd>{overlayCount}</dd>
+                </>
+              )}
             </>
           ) : (
             <>

@@ -8,8 +8,8 @@ use lopdf::{
 };
 use orb_pdf::{
     FormChoiceOption, FormFieldType, FormFieldUpdate, FormFieldValue, PdfError, PdfExportMode,
-    TextFieldAlign, WebTrustProvider, apply_form_updates, export_pdf_with_mode, flatten_form_pdf,
-    inspect_pdf,
+    PdfOverlay, PdfOverlayColor, PdfOverlayFont, PdfOverlayKind, TextFieldAlign, WebTrustProvider,
+    apply_form_updates, export_pdf_edits, export_pdf_with_mode, flatten_form_pdf, inspect_pdf,
 };
 
 /// Builds a rich multi-page PDF exercising real-world AcroForm constructs:
@@ -2028,4 +2028,455 @@ fn dynamic_xfa_single_xdp_stream_and_missing_datasets_and_owner_encrypted_roundt
         FormFieldValue::Text("Created datasets packet".into())
     );
 }
+
+#[test]
+fn flat_pdf_overlays_incremental_roundtrip_edit_delete_and_flatten() {
+    // Build a flat PDF with an existing /Link annotation that must survive both modes
+    let mut doc = Document::load_mem(&orb_pdf::fixture::generate_flat_form_pdf()).unwrap();
+    let page_id = *doc.get_pages().values().next().unwrap();
+    let mut link = Dictionary::new();
+    link.set("Type", Object::Name(b"Annot".to_vec()));
+    link.set("Subtype", Object::Name(b"Link".to_vec()));
+    link.set(
+        "Rect",
+        Object::Array(vec![
+            Object::Integer(54),
+            Object::Integer(50),
+            Object::Integer(180),
+            Object::Integer(68),
+        ]),
+    );
+    let link_id = doc.add_object(Object::Dictionary(link));
+    doc.get_dictionary_mut(page_id)
+        .unwrap()
+        .set("Annots", Object::Array(vec![Object::Reference(link_id)]));
+    let mut flat_bytes = Vec::new();
+    doc.save_to(&mut flat_bytes).unwrap();
+
+    let trust = WebTrustProvider::default();
+    let initial = inspect_pdf(&flat_bytes, Some("flat.pdf"), &trust).expect("inspect flat pdf");
+    assert!(!initial.has_forms);
+    assert!(initial.overlays.is_empty());
+
+    let overlays = vec![
+        PdfOverlay {
+            id: "ovl-text-1".into(),
+            page_index: 0,
+            kind: PdfOverlayKind::Text,
+            rect: [148.0, 624.0, 380.0, 668.0],
+            text: "René — €100\nSecond Line".into(),
+            font_size: 12.0,
+            font: PdfOverlayFont::Courier,
+            bold: true,
+            color: PdfOverlayColor::Blue,
+        },
+        PdfOverlay {
+            id: "ovl-check-1".into(),
+            page_index: 0,
+            kind: PdfOverlayKind::Checkmark,
+            rect: [148.0, 488.0, 162.0, 502.0],
+            text: String::new(),
+            font_size: 12.0,
+            font: PdfOverlayFont::Helvetica,
+            bold: false,
+            color: PdfOverlayColor::Black,
+        },
+        PdfOverlay {
+            id: "ovl-cross-1".into(),
+            page_index: 0,
+            kind: PdfOverlayKind::Cross,
+            rect: [236.0, 488.0, 250.0, 502.0],
+            text: String::new(),
+            font_size: 12.0,
+            font: PdfOverlayFont::Helvetica,
+            bold: false,
+            color: PdfOverlayColor::Red,
+        },
+        PdfOverlay {
+            id: "ovl-dot-1".into(),
+            page_index: 0,
+            kind: PdfOverlayKind::Dot,
+            rect: [148.0, 434.0, 160.0, 446.0],
+            text: String::new(),
+            font_size: 10.0,
+            font: PdfOverlayFont::Helvetica,
+            bold: false,
+            color: PdfOverlayColor::Black,
+        },
+        PdfOverlay {
+            id: "ovl-white-1".into(),
+            page_index: 0,
+            kind: PdfOverlayKind::Whiteout,
+            rect: [140.0, 620.0, 390.0, 672.0],
+            text: String::new(),
+            font_size: 12.0,
+            font: PdfOverlayFont::Helvetica,
+            bold: false,
+            color: PdfOverlayColor::Black,
+        },
+    ];
+
+    // 1. Editable incremental update
+    let rev1 = export_pdf_edits(&flat_bytes, &[], &overlays, PdfExportMode::Incremental)
+        .expect("incremental overlay export failed");
+    assert!(rev1.starts_with(&flat_bytes), "incremental update must preserve original bytes");
+
+    let insp1 = inspect_pdf(&rev1, Some("flat.filled.pdf"), &trust).expect("re-inspect rev1");
+    assert_eq!(insp1.overlays.len(), 5);
+    let rt_text = insp1
+        .overlays
+        .iter()
+        .find(|o| o.id == "ovl-text-1")
+        .expect("text overlay must round-trip");
+    assert_eq!(rt_text.text, "René — €100\nSecond Line");
+    assert_eq!(rt_text.font, PdfOverlayFont::Courier);
+    assert!(rt_text.bold);
+    assert_eq!(rt_text.color, PdfOverlayColor::Blue);
+
+    // Check /Link preserved and WinAnsi escapes written into /AP /N
+    let rev1_doc = Document::load_mem(&rev1).unwrap();
+    let p1_id = *rev1_doc.get_pages().values().next().unwrap();
+    let p1_annots = rev1_doc
+        .get_dictionary(p1_id)
+        .unwrap()
+        .get(b"Annots")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    assert_eq!(p1_annots.len(), 6, "1 /Link + 5 overlay annotations expected");
+    let mut found_link = false;
+    let mut found_winansi_text = false;
+    for a in p1_annots {
+        let d = rev1_doc.get_dictionary(a.as_reference().unwrap()).unwrap();
+        let sub = d.get(b"Subtype").unwrap().as_name().unwrap();
+        if sub == b"Link" {
+            found_link = true;
+        }
+        if sub == b"FreeText" {
+            let ap_ref = d
+                .get(b"AP")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"N")
+                .unwrap()
+                .as_reference()
+                .unwrap();
+            let ap_stream = rev1_doc.get_object(ap_ref).unwrap().as_stream().unwrap();
+            let ap_str = String::from_utf8_lossy(&ap_stream.content);
+            if ap_str.contains("\\351") && ap_str.contains("\\227") && ap_str.contains("\\200") {
+                found_winansi_text = true;
+            }
+        }
+    }
+    assert!(found_link, "existing /Link annotation must survive incremental overlay save");
+    assert!(found_winansi_text, "FreeText /AP /N must contain WinAnsi-escaped Unicode text");
+
+    // 2. Second incremental update: edit text, move whiteout, delete Cross
+    let mut edited = insp1.overlays.clone();
+    edited.retain(|o| o.id != "ovl-cross-1");
+    for o in &mut edited {
+        if o.id == "ovl-text-1" {
+            o.text = "Ada Lovelace".into();
+        }
+        if o.id == "ovl-white-1" {
+            o.rect = [142.0, 622.0, 392.0, 674.0];
+        }
+    }
+    let rev2 = export_pdf_edits(&rev1, &[], &edited, PdfExportMode::Incremental)
+        .expect("second incremental overlay update failed");
+    assert!(rev2.starts_with(&rev1));
+    let insp2 = inspect_pdf(&rev2, Some("flat.rev2.pdf"), &trust).expect("re-inspect rev2");
+    assert_eq!(insp2.overlays.len(), 4);
+    assert!(insp2.overlays.iter().all(|o| o.id != "ovl-cross-1"));
+    assert_eq!(
+        insp2.overlays.iter().find(|o| o.id == "ovl-text-1").unwrap().text,
+        "Ada Lovelace"
+    );
+
+    // 3. Flattened export: bakes overlays (whiteout first, then text/marks) and preserves /Link
+    let flattened = export_pdf_edits(&rev2, &[], &edited, PdfExportMode::Flattened)
+        .expect("flatten overlays failed");
+    let flat_insp = inspect_pdf(&flattened, Some("flat.flattened.pdf"), &trust)
+        .expect("inspect flattened overlay pdf");
+    assert!(flat_insp.overlays.is_empty(), "flattened PDF must have 0 /OrbOverlay annotations");
+
+    let flat_doc = Document::load_mem(&flattened).unwrap();
+    let fp1_id = *flat_doc.get_pages().values().next().unwrap();
+    let fp1_dict = flat_doc.get_dictionary(fp1_id).unwrap();
+
+    // Only /Link survives in /Annots
+    let fp1_annots = fp1_dict.get(b"Annots").unwrap().as_array().unwrap();
+    assert_eq!(fp1_annots.len(), 1);
+    let kept = flat_doc
+        .get_dictionary(fp1_annots[0].as_reference().unwrap())
+        .unwrap();
+    assert_eq!(kept.get(b"Subtype").unwrap().as_name().unwrap(), b"Link");
+
+    // Verify whiteout XObject (/OrbOvl0) is painted BEFORE text/marks and contains 1 1 1 rg fill
+    let xobjs = fp1_dict
+        .get(b"Resources")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"XObject")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let ovl0_ref = xobjs.get(b"OrbOvl0").unwrap().as_reference().unwrap();
+    let ovl0_stream = flat_doc.get_object(ovl0_ref).unwrap().as_stream().unwrap();
+    let ovl0_bytes = ovl0_stream
+        .decompressed_content()
+        .unwrap_or_else(|_| ovl0_stream.content.clone());
+    let ovl0_str = String::from_utf8_lossy(&ovl0_bytes);
+    assert!(
+        ovl0_str.contains("1 1 1 rg"),
+        "OrbOvl0 must be whiteout painted first, got: {ovl0_str}"
+    );
+
+    let mut all_baked = String::new();
+    for (_name, obj_ref) in xobjs.iter() {
+        let s = flat_doc
+            .get_object(obj_ref.as_reference().unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        let d = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+        all_baked.push_str(&String::from_utf8_lossy(&d));
+        all_baked.push('\n');
+    }
+    assert!(all_baked.contains("(Ada Lovelace)"), "baked XObjects must contain overlay text");
+
+    // Content stream wraps original in q ... Q and draws /OrbOvl0 before /OrbOvl1
+    let contents = fp1_dict.get(b"Contents").unwrap().as_array().unwrap();
+    let last_stream = flat_doc
+        .get_object(contents.last().unwrap().as_reference().unwrap())
+        .unwrap()
+        .as_stream()
+        .unwrap();
+    let last_str = String::from_utf8_lossy(&last_stream.content);
+    assert!(last_str.starts_with("Q\n"));
+    let pos0 = last_str.find("/OrbOvl0 Do").expect("/OrbOvl0 Do missing");
+    let pos1 = last_str.find("/OrbOvl1 Do").expect("/OrbOvl1 Do missing");
+    assert!(pos0 < pos1, "whiteout /OrbOvl0 must be drawn before /OrbOvl1");
+}
+
+#[test]
+fn overlays_support_rotated_pages_and_owner_encrypted_flat_pdfs() {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut page_ids = Vec::new();
+    for rot in [90i64, 180, 270] {
+        let mut p = Dictionary::new();
+        p.set("Type", Object::Name(b"Page".to_vec()));
+        p.set("Parent", Object::Reference(pages_id));
+        p.set("Rotate", Object::Integer(rot));
+        p.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        page_ids.push(Object::Reference(doc.add_object(Object::Dictionary(p))));
+    }
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Count", Object::Integer(3));
+    pages.set("Kids", Object::Array(page_ids));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let mut cat = Dictionary::new();
+    cat.set("Type", Object::Name(b"Catalog".to_vec()));
+    cat.set("Pages", Object::Reference(pages_id));
+    let cat_id = doc.add_object(Object::Dictionary(cat));
+    doc.trailer.set("Root", Object::Reference(cat_id));
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::String(b"0123456789abcdef".to_vec(), StringFormat::Hexadecimal),
+            Object::String(b"0123456789abcdef".to_vec(), StringFormat::Hexadecimal),
+        ]),
+    );
+
+    let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
+    let enc_state = EncryptionState::try_from(EncryptionVersion::V4 {
+        document: &doc,
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner-secret-flat",
+        user_password: "",
+        permissions: Permissions::PRINTABLE,
+    })
+    .expect("encryption state");
+    doc.encrypt(&enc_state).expect("encrypt rotated flat pdf");
+
+    let mut enc_bytes = Vec::new();
+    doc.save_to(&mut enc_bytes).unwrap();
+
+    let mut overlays = Vec::new();
+    for page_idx in 0..3 {
+        overlays.push(PdfOverlay {
+            id: format!("rot-txt-{page_idx}"),
+            page_index: page_idx,
+            kind: PdfOverlayKind::Text,
+            rect: [100.0, 200.0, 240.0, 240.0],
+            text: format!("Page {page_idx} Rotated"),
+            font_size: 11.0,
+            font: PdfOverlayFont::Times,
+            bold: false,
+            color: PdfOverlayColor::Black,
+        });
+        overlays.push(PdfOverlay {
+            id: format!("rot-chk-{page_idx}"),
+            page_index: page_idx,
+            kind: PdfOverlayKind::Checkmark,
+            rect: [300.0, 300.0, 320.0, 320.0],
+            text: String::new(),
+            font_size: 12.0,
+            font: PdfOverlayFont::Helvetica,
+            bold: false,
+            color: PdfOverlayColor::Blue,
+        });
+    }
+
+    let trust = WebTrustProvider::default();
+
+    // Incremental update on AES-128 owner-encrypted rotated PDF
+    let inc = export_pdf_edits(&enc_bytes, &[], &overlays, PdfExportMode::Incremental)
+        .expect("incremental overlay on encrypted rotated PDF failed");
+    assert!(inc.starts_with(&enc_bytes));
+
+    let inc_insp = inspect_pdf(&inc, Some("rot.filled.pdf"), &trust)
+        .expect("inspect encrypted rotated overlay PDF");
+    assert_eq!(inc_insp.page_count, 3);
+    assert_eq!(inc_insp.overlays.len(), 6);
+    assert_eq!(inc_insp.pages[0].rotation, 90);
+    assert_eq!(inc_insp.pages[1].rotation, 180);
+    assert_eq!(inc_insp.pages[2].rotation, 270);
+
+    // Flattened export on AES-128 owner-encrypted rotated PDF
+    let flat = export_pdf_edits(&enc_bytes, &[], &overlays, PdfExportMode::Flattened)
+        .expect("flatten overlay on encrypted rotated PDF failed");
+    let flat_insp = inspect_pdf(&flat, Some("rot.flattened.pdf"), &trust)
+        .expect("inspect flattened rotated PDF");
+    assert!(flat_insp.overlays.is_empty());
+
+    let flat_doc = Document::load_mem(&flat).unwrap();
+    for (idx, (_pnum, &pid)) in flat_doc.get_pages().iter().enumerate() {
+        let pdict = flat_doc.get_dictionary(pid).unwrap();
+        let xobjs = pdict
+            .get(b"Resources")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"XObject")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert_eq!(xobjs.len(), 2, "page {idx} should have 2 baked overlay XObjects");
+        let x0_ref = xobjs.get(b"OrbOvl0").unwrap().as_reference().unwrap();
+        let x0_stream = flat_doc.get_object(x0_ref).unwrap().as_stream().unwrap();
+        let x0_bytes = x0_stream
+            .decompressed_content()
+            .unwrap_or_else(|_| x0_stream.content.clone());
+        let x0_str = String::from_utf8_lossy(&x0_bytes);
+        assert!(
+            x0_str.contains(" cm\n"),
+            "rotated page {idx} XObject must contain rotation CTM `cm`, got: {x0_str}"
+        );
+    }
+}
+
+#[test]
+fn combined_acroform_and_overlay_edits_export_incrementally_and_flattened() {
+    let raw = build_complex_form_pdf();
+    let updates = vec![FormFieldUpdate {
+        field_name: "MirroredName".into(),
+        value: FormFieldValue::Text("Grace Hopper".into()),
+    }];
+    let overlays = vec![
+        PdfOverlay {
+            id: "combo-note".into(),
+            page_index: 0,
+            kind: PdfOverlayKind::Text,
+            rect: [60.0, 80.0, 260.0, 108.0],
+            text: "Verified by Orb".into(),
+            font_size: 11.0,
+            font: PdfOverlayFont::Helvetica,
+            bold: true,
+            color: PdfOverlayColor::Blue,
+        },
+        PdfOverlay {
+            id: "combo-check".into(),
+            page_index: 1,
+            kind: PdfOverlayKind::Checkmark,
+            rect: [80.0, 620.0, 96.0, 636.0],
+            text: String::new(),
+            font_size: 12.0,
+            font: PdfOverlayFont::Helvetica,
+            bold: false,
+            color: PdfOverlayColor::Black,
+        },
+    ];
+
+    let trust = WebTrustProvider::default();
+
+    // Combined incremental export
+    let inc = export_pdf_edits(&raw, &updates, &overlays, PdfExportMode::Incremental)
+        .expect("combined incremental export failed");
+    assert!(inc.starts_with(&raw));
+    let inc_insp = inspect_pdf(&inc, Some("combo.filled.pdf"), &trust).unwrap();
+    assert!(inc_insp.has_forms);
+    assert_eq!(
+        inc_insp
+            .form_fields
+            .iter()
+            .find(|f| f.name == "MirroredName")
+            .unwrap()
+            .value,
+        FormFieldValue::Text("Grace Hopper".into())
+    );
+    assert_eq!(inc_insp.overlays.len(), 2);
+    assert_eq!(inc_insp.overlays[0].text, "Verified by Orb");
+    assert_eq!(inc_insp.overlays[1].page_index, 1);
+
+    // Combined flattened export
+    let flat = export_pdf_edits(&raw, &updates, &overlays, PdfExportMode::Flattened)
+        .expect("combined flattened export failed");
+    let flat_insp = inspect_pdf(&flat, Some("combo.flattened.pdf"), &trust).unwrap();
+    assert!(!flat_insp.has_forms);
+    assert!(flat_insp.form_fields.is_empty());
+    assert!(flat_insp.overlays.is_empty());
+
+    let flat_doc = Document::load_mem(&flat).unwrap();
+    let page_ids: Vec<_> = flat_doc.get_pages().into_values().collect();
+    let p1_dict = flat_doc.get_dictionary(page_ids[0]).unwrap();
+    let xobjs = p1_dict
+        .get(b"Resources")
+        .unwrap()
+        .as_dict()
+        .unwrap()
+        .get(b"XObject")
+        .unwrap()
+        .as_dict()
+        .unwrap();
+    let mut p1_baked = String::new();
+    for (_k, v) in xobjs.iter() {
+        let s = flat_doc
+            .get_object(v.as_reference().unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        let d = s.decompressed_content().unwrap_or_else(|_| s.content.clone());
+        p1_baked.push_str(&String::from_utf8_lossy(&d));
+        p1_baked.push('\n');
+    }
+    assert!(p1_baked.contains("(Grace Hopper)"), "baked page 1 must include AcroForm text");
+    assert!(p1_baked.contains("(Verified by Orb)"), "baked page 1 must include overlay text");
+}
+
 

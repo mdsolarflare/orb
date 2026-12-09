@@ -245,6 +245,7 @@ describe('pdfForms helpers', () => {
       ],
       outline: [],
       formFields: [],
+      overlays: [],
       xfaForm: {
         kind: 'dynamic',
         title: 'Travel Form',

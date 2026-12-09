@@ -234,6 +234,15 @@ pub fn export_pdf_forms_flattened(
     Ok(orb_pdf::flatten_form_pdf(raw_pdf, updates)?)
 }
 
+pub fn export_pdf_edits(
+    raw_pdf: &[u8],
+    updates: &[FormFieldUpdate],
+    overlays: &[orb_pdf::PdfOverlay],
+    mode: orb_pdf::PdfExportMode,
+) -> Result<Vec<u8>, EngineError> {
+    Ok(orb_pdf::export_pdf_edits(raw_pdf, updates, overlays, mode)?)
+}
+
 pub fn reverify_pdf(
     raw_pdf: &[u8],
     filename: Option<&str>,
@@ -265,6 +274,13 @@ pub fn list_samples() -> Vec<SampleDescriptor> {
             filename: "orb-travel-reimbursement-xfa.pdf".into(),
             format: DocumentFormat::Pdf,
             description: "Adobe LiveCycle / Dynamic XFA form parsed locally for interactive editing, XML datasets save, and flattened PDF export.".into(),
+        },
+        SampleDescriptor {
+            id: "flat-form-pdf".into(),
+            label: "Flat PDF Form (.pdf)".into(),
+            filename: "orb-visitor-intake-flat.pdf".into(),
+            format: DocumentFormat::Pdf,
+            description: "Non-fillable flat PDF form for testing freeform Fill & Overlay (text, dates, checkmarks, crosses, dots, and whiteout).".into(),
         },
         SampleDescriptor {
             id: "sample-docx".into(),
@@ -312,6 +328,11 @@ pub fn generate_sample(sample_id: &str) -> Result<GeneratedSample, EngineError> 
         "dynamic-xfa-pdf" => Ok(GeneratedSample {
             filename: "orb-travel-reimbursement-xfa.pdf".into(),
             bytes: orb_pdf::fixture::generate_dynamic_xfa_form_pdf(),
+            hint_pem: None,
+        }),
+        "flat-form-pdf" => Ok(GeneratedSample {
+            filename: "orb-visitor-intake-flat.pdf".into(),
+            bytes: orb_pdf::fixture::generate_flat_form_pdf(),
             hint_pem: None,
         }),
         "sample-docx" => {
@@ -626,6 +647,9 @@ mod tests {
                     if sample_desc.id == "dynamic-xfa-pdf" {
                         assert!(inspection.has_forms);
                         assert!(inspection.xfa_form.is_some());
+                    } else if sample_desc.id == "flat-form-pdf" {
+                        assert!(!inspection.has_forms);
+                        assert!(inspection.overlays.is_empty());
                     } else {
                         assert!(inspection.has_signatures);
                     }
@@ -728,6 +752,73 @@ mod tests {
                 assert!(!inspection.has_forms);
                 assert!(inspection.xfa_form.is_none());
                 assert!(inspection.page_count >= 1);
+            }
+            _ => panic!("expected pdf"),
+        }
+    }
+
+    #[test]
+    fn exports_flat_pdf_overlays_incremental_and_flattened_via_engine() {
+        let sample = generate_sample("flat-form-pdf").expect("generate flat sample");
+        let overlays = vec![
+            orb_pdf::PdfOverlay {
+                id: "ovl-1".into(),
+                page_index: 0,
+                kind: orb_pdf::PdfOverlayKind::Text,
+                rect: [135.0, 644.0, 360.0, 666.0],
+                text: "Ada Lovelace".into(),
+                font_size: 12.0,
+                font: orb_pdf::PdfOverlayFont::Helvetica,
+                bold: true,
+                color: orb_pdf::PdfOverlayColor::Blue,
+            },
+            orb_pdf::PdfOverlay {
+                id: "ovl-2".into(),
+                page_index: 0,
+                kind: orb_pdf::PdfOverlayKind::Checkmark,
+                rect: [130.0, 556.0, 144.0, 570.0],
+                text: String::new(),
+                font_size: 12.0,
+                font: orb_pdf::PdfOverlayFont::Helvetica,
+                bold: false,
+                color: orb_pdf::PdfOverlayColor::Black,
+            },
+        ];
+
+        let editable = export_pdf_edits(
+            &sample.bytes,
+            &[],
+            &overlays,
+            orb_pdf::PdfExportMode::Incremental,
+        )
+        .expect("editable overlay export");
+        assert!(editable.starts_with(&sample.bytes));
+        let reopened = open_document(&editable, Some("flat.filled.pdf"), &[]).expect("reopen");
+        let json = serde_json::to_string(&reopened).expect("serialize");
+        assert!(json.contains("\"overlays\""));
+        assert!(json.contains("Ada Lovelace"));
+        match reopened {
+            OpenedDocument::Pdf { inspection } => {
+                assert_eq!(inspection.overlays.len(), 2);
+                assert_eq!(inspection.overlays[0].text, "Ada Lovelace");
+                assert_eq!(inspection.overlays[1].kind, orb_pdf::PdfOverlayKind::Checkmark);
+            }
+            _ => panic!("expected pdf"),
+        }
+
+        let flattened = export_pdf_edits(
+            &sample.bytes,
+            &[],
+            &overlays,
+            orb_pdf::PdfExportMode::Flattened,
+        )
+        .expect("flattened overlay export");
+        let reopened_flat =
+            open_document(&flattened, Some("flat.flattened.pdf"), &[]).expect("reopen flat");
+        match reopened_flat {
+            OpenedDocument::Pdf { inspection } => {
+                assert!(inspection.overlays.is_empty());
+                assert_eq!(inspection.page_count, 1);
             }
             _ => panic!("expected pdf"),
         }

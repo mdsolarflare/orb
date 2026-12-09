@@ -6,15 +6,15 @@ See [SPEC.md](./SPEC.md) for the full technical specification.
 
 ## Supported Formats (Prototype)
 
-- **PDF (`.pdf`)** — High-fidelity page viewing, selectable text, interactive **AcroForm** and **Dynamic XFA** form editing with both editable (incremental-update) and flattened PDF export, and pure-Rust CMS/PKCS#7 + X.509 digital signature verification.
+- **PDF (`.pdf`)** — High-fidelity page viewing, selectable text, interactive **AcroForm** and **Dynamic XFA** form editing, freeform **Fill & Overlay** for flat/non-fillable PDFs (text, dates, checkmarks, crosses, dots, whiteout masks) with both editable (incremental-update) and flattened PDF export, and pure-Rust CMS/PKCS#7 + X.509 digital signature verification.
 - **Microsoft Word (`.docx` & legacy `.doc`)** — Pure-Rust OOXML and OLE2/CFB MS-DOC decoders into a canonical IR, inline block editing, and clean export to `.docx` or `.md`.
 - **Markdown (`.md`)** — CommonMark + GFM viewer and live split-pane editor with `.md` and `.docx` export.
 
-### PDF Form Support & Roadmap
+### PDF Form & Fill Support
 
 - **AcroForm PDFs** — Interactive editing directly on rendered PDF pages (text, multiline, comb, password, checkboxes & mutually-exclusive checkbox groups, radio groups, dropdowns, editable comboboxes, and single/multi-select listboxes), including owner-password-restricted forms with an empty open password. Supports **Save Editable PDF** (incremental update preserving original bytes) and **Export Flattened PDF** (baking filled values into page content).
 - **Dynamic & Hybrid XFA PDFs** — Hybrid XFA+AcroForm forms edit via AcroForm and strip stale XFA overrides on export. Dynamic XFA-only PDFs (Adobe LiveCycle / AEM Forms) parse embedded XFA `<template>` and `<xfa:datasets>` XML into an interactive form workspace, supporting **Save Editable PDF** (incremental update to `<xfa:datasets>` XML) and **Export Flattened PDF** (rendering a standalone multi-page standard PDF readable in any viewer).
-- **Flat / Non-Fillable PDFs (Future)** — Freeform **Fill & Overlay** (placing arbitrary text, checkmarks, or annotations onto flat or scanned PDFs that do not contain AcroForm or XFA form fields) is not yet supported and may be implemented later.
+- **Flat / Non-Fillable PDFs (Fill & Overlay)** — Freeform **Fill & Overlay** toolbar on any PDF page (works on flat/scanned PDFs and alongside AcroForms). Click to place **Text**, **Date**, **Checkmark**, **Cross**, **Dot**, or **Whiteout** masks; customize font family (`Sans`/`Serif`/`Mono`), bold, size (`8–48pt`), and ink color (`Black`/`Blue`/`Red`); drag to move, drag corner handle to resize, nudge with arrow keys (`Shift` for 5pt), duplicate, delete, and undo/redo. **Save Editable PDF** appends standard PDF annotations (`/FreeText`, `/Stamp`, `/Square`) with upright `/AP /N` appearance streams and `/OrbOverlay` metadata for lossless re-editing; **Export Flattened PDF** permanently bakes whiteouts and overlays into page content.
 
 ## Prerequisites
 

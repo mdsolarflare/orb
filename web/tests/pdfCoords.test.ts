@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pdfRectToViewport } from '../src/adapters/pdf/types';
+import { pdfRectToViewport, viewportRectToPdf } from '../src/adapters/pdf/types';
 import type { PdfPageMetrics } from '../src/types';
 
 const letterPage: PdfPageMetrics = {
@@ -59,3 +59,70 @@ describe('pdfRectToViewport', () => {
     expect(vp270.height).toBeCloseTo(40);
   });
 });
+
+describe('viewportRectToPdf', () => {
+  it('inverts pdfRectToViewport across 0, 90, 180, 270 rotations, cropBox offsets, and scale', () => {
+    const cases: { page: PdfPageMetrics; rect: [number, number, number, number]; scale: number }[] =
+      [
+        {
+          page: letterPage,
+          rect: [72, 640, 280, 668],
+          scale: 1.15,
+        },
+        {
+          page: {
+            ...letterPage,
+            cropBox: [12, 24, 600, 760],
+            width: 588,
+            height: 736,
+            rotation: 0,
+          },
+          rect: [80, 120, 240, 170],
+          scale: 1.5,
+        },
+        {
+          page: {
+            ...letterPage,
+            cropBox: [10, 20, 610, 720],
+            width: 700,
+            height: 600,
+            rotation: 90,
+          },
+          rect: [110, 120, 210, 160],
+          scale: 1.25,
+        },
+        {
+          page: {
+            ...letterPage,
+            cropBox: [15, 25, 605, 785],
+            width: 590,
+            height: 760,
+            rotation: 180,
+          },
+          rect: [120, 300, 320, 340],
+          scale: 1.15,
+        },
+        {
+          page: {
+            ...letterPage,
+            cropBox: [10, 30, 610, 750],
+            width: 720,
+            height: 600,
+            rotation: 270,
+          },
+          rect: [100, 200, 160, 290],
+          scale: 1.4,
+        },
+      ];
+
+    for (const { page, rect, scale } of cases) {
+      const vp = pdfRectToViewport(rect, page, scale);
+      const back = viewportRectToPdf(vp, page, scale);
+      expect(back[0]).toBeCloseTo(rect[0], 5);
+      expect(back[1]).toBeCloseTo(rect[1], 5);
+      expect(back[2]).toBeCloseTo(rect[2], 5);
+      expect(back[3]).toBeCloseTo(rect[3], 5);
+    }
+  });
+});
+

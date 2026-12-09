@@ -21,6 +21,8 @@ import type {
   FormFieldValue,
   OpenedDocument,
   PdfExportMode,
+  PdfOverlay,
+  PdfOverlayTool,
   SampleDescriptor,
 } from './types';
 import { replaceExtension, triggerBlobDownload } from './utils/download';
@@ -32,6 +34,15 @@ import {
   computeDirtyFields,
   formValuesEqual,
 } from './utils/pdfForms';
+import {
+  cloneOverlays,
+  DEFAULT_OVERLAY_STYLE,
+  makeOverlayId,
+  nudgeOverlayRect,
+  overlaysEqual,
+  scaleMarkOverlayRect,
+  type OverlayDefaultStyle,
+} from './utils/pdfOverlays';
 import { orbClient } from './worker/client';
 
 const MAX_UNDO_DEPTH = 60;
@@ -78,6 +89,11 @@ interface HistoryEntry {
   filename: string | null;
 }
 
+interface PdfEditSnapshot {
+  values: Record<string, FormFieldValue>;
+  overlays: PdfOverlay[];
+}
+
 interface EnqueueWordOpsOptions {
   syncDom?: boolean;
   skipIfUnchanged?: boolean;
@@ -105,11 +121,16 @@ const OrbAppInner: React.FC = () => {
   const trustedRootsPemRef = useRef<string[]>([]);
   const reverifyRequestIdRef = useRef(0);
   const pdfEditRevRef = useRef(0);
+  const pdfOverlaysEditRevRef = useRef(0);
   const pdfFieldEditRevsRef = useRef<Map<string, number>>(new Map());
   const pdfInitialFormValuesRef = useRef<Record<string, FormFieldValue>>({});
   const pdfFormValuesRef = useRef<Record<string, FormFieldValue>>({});
-  const pdfUndoStackRef = useRef<Record<string, FormFieldValue>[]>([]);
-  const pdfRedoStackRef = useRef<Record<string, FormFieldValue>[]>([]);
+  const pdfInitialOverlaysRef = useRef<PdfOverlay[]>([]);
+  const pdfOverlaysRef = useRef<PdfOverlay[]>([]);
+  const pdfActiveOverlayToolRef = useRef<PdfOverlayTool>('select');
+  const pdfSelectedOverlayIdRef = useRef<string | null>(null);
+  const pdfUndoStackRef = useRef<PdfEditSnapshot[]>([]);
+  const pdfRedoStackRef = useRef<PdfEditSnapshot[]>([]);
   const pdfLastEditMetaRef = useRef<{ fieldName: string; timestamp: number } | null>(null);
   const findActiveIndexRef = useRef(0);
   const markdownDraftRef = useRef('');
@@ -163,6 +184,12 @@ const OrbAppInner: React.FC = () => {
   const [dirtyDoc, setDirtyDoc] = useState(false);
   const [pdfFormValues, setPdfFormValues] = useState<Record<string, FormFieldValue>>({});
   const [pdfDirtyFields, setPdfDirtyFields] = useState<Set<string>>(new Set());
+  const [pdfOverlays, setPdfOverlays] = useState<PdfOverlay[]>([]);
+  const [pdfOverlaysDirty, setPdfOverlaysDirty] = useState(false);
+  const [pdfActiveOverlayTool, setPdfActiveOverlayTool] = useState<PdfOverlayTool>('select');
+  const [pdfSelectedOverlayId, setPdfSelectedOverlayId] = useState<string | null>(null);
+  const [pdfOverlayDefaultStyle, setPdfOverlayDefaultStyle] =
+    useState<OverlayDefaultStyle>(DEFAULT_OVERLAY_STYLE);
   const [pdfUndoDepth, setPdfUndoDepth] = useState(0);
   const [pdfRedoDepth, setPdfRedoDepth] = useState(0);
   const [pdfHighlightFields, setPdfHighlightFields] = useState(true);
@@ -177,7 +204,10 @@ const OrbAppInner: React.FC = () => {
   findActiveIndexRef.current = findActiveIndex;
   markdownDraftRef.current = markdownDraft;
   pdfFormValuesRef.current = pdfFormValues;
-  const isDirty = doc?.kind === 'pdf' ? pdfDirtyFields.size > 0 : dirtyDoc;
+  pdfOverlaysRef.current = pdfOverlays;
+  pdfActiveOverlayToolRef.current = pdfActiveOverlayTool;
+  pdfSelectedOverlayIdRef.current = pdfSelectedOverlayId;
+  const isDirty = doc?.kind === 'pdf' ? pdfDirtyFields.size > 0 || pdfOverlaysDirty : dirtyDoc;
 
   const clearMarkdownDebounce = useCallback(() => {
     if (mdDebounceRef.current !== null) {
@@ -244,6 +274,7 @@ const OrbAppInner: React.FC = () => {
       setReplaceBusy(false);
       reverifyRequestIdRef.current += 1;
       pdfEditRevRef.current = 0;
+      pdfOverlaysEditRevRef.current = 0;
       pdfFieldEditRevsRef.current.clear();
       setCreatingDoc(false);
       setLoadingSampleId(null);
@@ -271,6 +302,10 @@ const OrbAppInner: React.FC = () => {
       setLinkOpen(false);
       setEditorSelection(EMPTY_SELECTION);
       setPdfDirtyFields(new Set());
+      setPdfOverlays([]);
+      setPdfOverlaysDirty(false);
+      setPdfActiveOverlayTool('select');
+      setPdfSelectedOverlayId(null);
       setPdfActiveFieldName(null);
       setFocusFieldRequest(null);
       setPdfHighlightFields(true);
@@ -295,14 +330,20 @@ const OrbAppInner: React.FC = () => {
         pdfInitialFormValuesRef.current = cloneFormValuesMap(initialForms);
         pdfFormValuesRef.current = initialForms;
         setPdfFormValues(initialForms);
+
+        const initialOverlays = cloneOverlays(opened.inspection.overlays ?? []);
+        pdfInitialOverlaysRef.current = cloneOverlays(initialOverlays);
+        pdfOverlaysRef.current = initialOverlays;
+        setPdfOverlays(initialOverlays);
+        setPdfOverlaysDirty(false);
+
         if (opened.inspection.hasSignatures) {
           setInspectorTab('signatures');
           setShowInspector(true);
-        } else if (opened.inspection.hasForms) {
+        } else {
+          // Open Forms & Fill tab for AcroForm, Dynamic XFA, AND flat PDFs (Fill & Overlay)
           setInspectorTab('forms');
           setShowInspector(true);
-        } else {
-          setShowInspector(false);
         }
       }
     },
@@ -821,31 +862,40 @@ const OrbAppInner: React.FC = () => {
     [enqueueWordOps, wordEditMode],
   );
 
-  const applyPdfFormSnapshot = useCallback(
-    (nextValues: Record<string, FormFieldValue>, recordUndo: boolean, coalesceField?: string) => {
+  const applyPdfEditSnapshot = useCallback(
+    (
+      nextValues: Record<string, FormFieldValue>,
+      nextOverlays: PdfOverlay[],
+      recordUndo: boolean,
+      coalesceKey?: string,
+    ) => {
       const prevValues = pdfFormValuesRef.current;
+      const prevOverlays = pdfOverlaysRef.current;
       if (recordUndo) {
         const now = Date.now();
         const last = pdfLastEditMetaRef.current;
         const shouldCoalesce =
-          coalesceField !== undefined &&
+          coalesceKey !== undefined &&
           last !== null &&
-          last.fieldName === coalesceField &&
+          last.fieldName === coalesceKey &&
           now - last.timestamp < 650 &&
           pdfUndoStackRef.current.length > 0;
 
         if (!shouldCoalesce) {
           const nextUndo = [
             ...pdfUndoStackRef.current.slice(-(MAX_UNDO_DEPTH - 1)),
-            cloneFormValuesMap(prevValues),
+            {
+              values: cloneFormValuesMap(prevValues),
+              overlays: cloneOverlays(prevOverlays),
+            },
           ];
           pdfUndoStackRef.current = nextUndo;
           setPdfUndoDepth(nextUndo.length);
         }
         pdfRedoStackRef.current = [];
         setPdfRedoDepth(0);
-        pdfLastEditMetaRef.current = coalesceField
-          ? { fieldName: coalesceField, timestamp: now }
+        pdfLastEditMetaRef.current = coalesceKey
+          ? { fieldName: coalesceKey, timestamp: now }
           : null;
       }
 
@@ -856,10 +906,24 @@ const OrbAppInner: React.FC = () => {
           pdfFieldEditRevsRef.current.set(fieldName, rev);
         }
       }
+      if (!overlaysEqual(prevOverlays, nextOverlays)) {
+        pdfOverlaysEditRevRef.current = rev;
+      }
 
       pdfFormValuesRef.current = nextValues;
       setPdfFormValues(nextValues);
       setPdfDirtyFields(computeDirtyFields(pdfInitialFormValuesRef.current, nextValues));
+
+      const clonedOverlays = cloneOverlays(nextOverlays);
+      pdfOverlaysRef.current = clonedOverlays;
+      setPdfOverlays(clonedOverlays);
+      setPdfOverlaysDirty(!overlaysEqual(pdfInitialOverlaysRef.current, clonedOverlays));
+
+      const selectedId = pdfSelectedOverlayIdRef.current;
+      if (selectedId && !clonedOverlays.some((ov) => ov.id === selectedId)) {
+        pdfSelectedOverlayIdRef.current = null;
+        setPdfSelectedOverlayId(null);
+      }
     },
     [],
   );
@@ -869,11 +933,123 @@ const OrbAppInner: React.FC = () => {
       const prev = pdfFormValuesRef.current;
       if (formValuesEqual(prev[fieldName], value)) return;
       const next = { ...prev, [fieldName]: cloneFormValue(value) };
-      const coalesceKey = value.kind === 'text' ? fieldName : undefined;
-      applyPdfFormSnapshot(next, true, coalesceKey);
+      const coalesceKey = value.kind === 'text' ? `field:${fieldName}` : undefined;
+      applyPdfEditSnapshot(next, pdfOverlaysRef.current, true, coalesceKey);
     },
-    [applyPdfFormSnapshot],
+    [applyPdfEditSnapshot],
   );
+
+  const handleOverlayDefaultStyleChange = useCallback((patch: Partial<OverlayDefaultStyle>) => {
+    setPdfOverlayDefaultStyle((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleAddPdfOverlay = useCallback(
+    (overlay: PdfOverlay) => {
+      const nextOverlays = [...pdfOverlaysRef.current, overlay];
+      applyPdfEditSnapshot(pdfFormValuesRef.current, nextOverlays, true);
+      pdfSelectedOverlayIdRef.current = overlay.id;
+      setPdfSelectedOverlayId(overlay.id);
+    },
+    [applyPdfEditSnapshot],
+  );
+
+  const handleUpdatePdfOverlay = useCallback(
+    (
+      id: string,
+      patch: Partial<PdfOverlay>,
+      options?: { recordHistory?: boolean; coalesceKey?: string },
+    ) => {
+      const prevOverlays = pdfOverlaysRef.current;
+      let changed = false;
+      const currentDoc = docRef.current;
+      const pages = currentDoc?.kind === 'pdf' ? currentDoc.inspection.pages : [];
+
+      const nextOverlays = prevOverlays.map((ov) => {
+        if (ov.id !== id) return ov;
+        changed = true;
+        let nextRect = patch.rect ?? ov.rect;
+        if (
+          patch.fontSize !== undefined &&
+          patch.rect === undefined &&
+          (ov.kind === 'checkmark' || ov.kind === 'cross' || ov.kind === 'dot')
+        ) {
+          const page = pages[ov.pageIndex];
+          if (page) {
+            nextRect = scaleMarkOverlayRect(ov, patch.fontSize, page);
+          }
+        }
+        return {
+          ...ov,
+          ...patch,
+          rect: [nextRect[0], nextRect[1], nextRect[2], nextRect[3]] as [
+            number,
+            number,
+            number,
+            number,
+          ],
+        };
+      });
+
+      if (!changed || overlaysEqual(prevOverlays, nextOverlays)) return;
+      applyPdfEditSnapshot(
+        pdfFormValuesRef.current,
+        nextOverlays,
+        options?.recordHistory ?? true,
+        options?.coalesceKey,
+      );
+    },
+    [applyPdfEditSnapshot],
+  );
+
+  const handleDeletePdfOverlay = useCallback(
+    (id: string) => {
+      const prevOverlays = pdfOverlaysRef.current;
+      const nextOverlays = prevOverlays.filter((ov) => ov.id !== id);
+      if (nextOverlays.length === prevOverlays.length) return;
+      applyPdfEditSnapshot(pdfFormValuesRef.current, nextOverlays, true);
+    },
+    [applyPdfEditSnapshot],
+  );
+
+  const handleDuplicatePdfOverlay = useCallback(
+    (id: string) => {
+      const source = pdfOverlaysRef.current.find((ov) => ov.id === id);
+      if (!source) return;
+      const currentDoc = docRef.current;
+      const page =
+        currentDoc?.kind === 'pdf' ? currentDoc.inspection.pages[source.pageIndex] : undefined;
+      const nextRect: [number, number, number, number] = page
+        ? nudgeOverlayRect(source, 12, 12, page)
+        : [
+            source.rect[0] + 12,
+            source.rect[1] - 12,
+            source.rect[2] + 12,
+            source.rect[3] - 12,
+          ];
+      const duplicate: PdfOverlay = {
+        ...source,
+        id: makeOverlayId(),
+        rect: nextRect,
+      };
+      const nextOverlays = [...pdfOverlaysRef.current, duplicate];
+      applyPdfEditSnapshot(pdfFormValuesRef.current, nextOverlays, true);
+      pdfSelectedOverlayIdRef.current = duplicate.id;
+      setPdfSelectedOverlayId(duplicate.id);
+    },
+    [applyPdfEditSnapshot],
+  );
+
+  const handleFocusPdfOverlay = useCallback((overlayId: string, pageIndex: number) => {
+    pdfSelectedOverlayIdRef.current = overlayId;
+    setPdfSelectedOverlayId(overlayId);
+    setCurrentPage(pageIndex);
+    setFocusFieldRequest({
+      fieldId: overlayId,
+      pageIndex,
+      nonce: Date.now(),
+      kind: 'overlay',
+    });
+  }, []);
 
   const handlePdfUndo = useCallback(() => {
     const stack = pdfUndoStackRef.current;
@@ -882,15 +1058,18 @@ const OrbAppInner: React.FC = () => {
     const nextUndo = stack.slice(0, -1);
     const nextRedo = [
       ...pdfRedoStackRef.current.slice(-(MAX_UNDO_DEPTH - 1)),
-      cloneFormValuesMap(pdfFormValuesRef.current),
+      {
+        values: cloneFormValuesMap(pdfFormValuesRef.current),
+        overlays: cloneOverlays(pdfOverlaysRef.current),
+      },
     ];
     pdfUndoStackRef.current = nextUndo;
     pdfRedoStackRef.current = nextRedo;
     pdfLastEditMetaRef.current = null;
     setPdfUndoDepth(nextUndo.length);
     setPdfRedoDepth(nextRedo.length);
-    applyPdfFormSnapshot(prevSnapshot, false);
-  }, [applyPdfFormSnapshot]);
+    applyPdfEditSnapshot(prevSnapshot.values, prevSnapshot.overlays, false);
+  }, [applyPdfEditSnapshot]);
 
   const handlePdfRedo = useCallback(() => {
     const stack = pdfRedoStackRef.current;
@@ -899,15 +1078,18 @@ const OrbAppInner: React.FC = () => {
     const nextRedo = stack.slice(0, -1);
     const nextUndo = [
       ...pdfUndoStackRef.current.slice(-(MAX_UNDO_DEPTH - 1)),
-      cloneFormValuesMap(pdfFormValuesRef.current),
+      {
+        values: cloneFormValuesMap(pdfFormValuesRef.current),
+        overlays: cloneOverlays(pdfOverlaysRef.current),
+      },
     ];
     pdfUndoStackRef.current = nextUndo;
     pdfRedoStackRef.current = nextRedo;
     pdfLastEditMetaRef.current = null;
     setPdfUndoDepth(nextUndo.length);
     setPdfRedoDepth(nextRedo.length);
-    applyPdfFormSnapshot(nextSnapshot, false);
-  }, [applyPdfFormSnapshot]);
+    applyPdfEditSnapshot(nextSnapshot.values, nextSnapshot.overlays, false);
+  }, [applyPdfEditSnapshot]);
 
   const handleRevertPdfField = useCallback(
     (fieldName: string) => {
@@ -917,20 +1099,23 @@ const OrbAppInner: React.FC = () => {
         ...pdfFormValuesRef.current,
         [fieldName]: cloneFormValue(baseVal),
       };
-      applyPdfFormSnapshot(next, true);
+      applyPdfEditSnapshot(next, pdfOverlaysRef.current, true);
     },
-    [applyPdfFormSnapshot],
+    [applyPdfEditSnapshot],
   );
 
   const handleResetPdfForms = useCallback(() => {
     if (docRef.current?.kind !== 'pdf') return;
-    const restored = cloneFormValuesMap(pdfInitialFormValuesRef.current);
-    applyPdfFormSnapshot(restored, true);
-  }, [applyPdfFormSnapshot]);
+    const restoredForms = cloneFormValuesMap(pdfInitialFormValuesRef.current);
+    const restoredOverlays = cloneOverlays(pdfInitialOverlaysRef.current);
+    pdfSelectedOverlayIdRef.current = null;
+    setPdfSelectedOverlayId(null);
+    applyPdfEditSnapshot(restoredForms, restoredOverlays, true);
+  }, [applyPdfEditSnapshot]);
 
   const handleFocusPdfField = useCallback((fieldId: string, pageIndex: number) => {
     setCurrentPage(pageIndex);
-    setFocusFieldRequest({ fieldId, pageIndex, nonce: Date.now() });
+    setFocusFieldRequest({ fieldId, pageIndex, nonce: Date.now(), kind: 'field' });
   }, []);
 
   const handleExportPdf = useCallback(
@@ -941,7 +1126,7 @@ const OrbAppInner: React.FC = () => {
 
       if (exportMode === 'flattened' && currentDoc.inspection.hasSignatures) {
         const proceed = window.confirm(
-          'Exporting a flattened PDF bakes form values directly into the pages and removes interactive form fields and digital signature verification metadata. Continue?',
+          'Exporting a flattened PDF bakes form values and overlays directly into the pages and removes interactive form fields and digital signature verification metadata. Continue?',
         );
         if (!proceed) return;
       }
@@ -951,7 +1136,9 @@ const OrbAppInner: React.FC = () => {
       const editRevAtStart = pdfEditRevRef.current;
       const exportFilename = filenameRef.current;
       const currentValues = pdfFormValuesRef.current;
+      const currentOverlays = cloneOverlays(pdfOverlaysRef.current);
       const dirtyNow = computeDirtyFields(pdfInitialFormValuesRef.current, currentValues);
+      const overlaysDirtyNow = !overlaysEqual(pdfInitialOverlaysRef.current, currentOverlays);
 
       exportBusyRef.current = true;
       setExportBusy(true);
@@ -963,23 +1150,30 @@ const OrbAppInner: React.FC = () => {
         }));
 
         if (exportMode === 'flattened') {
-          const flattened = await orbClient.exportPdfFormsFlattened(bytes, updates);
+          const flattened = await orbClient.exportPdfEdits(
+            bytes,
+            updates,
+            currentOverlays,
+            'flattened',
+          );
           if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
           const outName = buildPdfExportFilename(exportFilename, 'flattened');
           triggerBlobDownload(new Uint8Array(flattened), outName, 'application/pdf');
           setStatusNotice(
-            `Exported finalized flattened PDF: ${outName} (form fields baked into pages).`,
+            `Exported finalized flattened PDF: ${outName} (fields and overlays baked into pages).`,
           );
           return;
         }
 
-        const exported =
-          updates.length > 0 ? await orbClient.exportPdfForms(bytes, updates) : bytes;
+        const hasChanges = updates.length > 0 || overlaysDirtyNow;
+        const exported = hasChanges
+          ? await orbClient.exportPdfEdits(bytes, updates, currentOverlays, 'incremental')
+          : bytes;
         if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
         const outName = buildPdfExportFilename(exportFilename, 'incremental');
         triggerBlobDownload(new Uint8Array(exported), outName, 'application/pdf');
 
-        if (updates.length > 0) {
+        if (hasChanges) {
           rawBytesRef.current = exported;
           setRawBytes(exported);
           filenameRef.current = outName;
@@ -998,16 +1192,29 @@ const OrbAppInner: React.FC = () => {
           }
 
           const baseForms = buildInitialInspectionFormValues(inspected);
+          const baseOverlays = cloneOverlays(inspected.overlays ?? []);
           pdfInitialFormValuesRef.current = cloneFormValuesMap(baseForms);
+          pdfInitialOverlaysRef.current = cloneOverlays(baseOverlays);
 
           if (pdfEditRevRef.current === editRevAtStart) {
             pdfFieldEditRevsRef.current.clear();
             pdfFormValuesRef.current = baseForms;
             setPdfFormValues(baseForms);
             setPdfDirtyFields(new Set());
+
+            pdfOverlaysRef.current = baseOverlays;
+            setPdfOverlays(baseOverlays);
+            setPdfOverlaysDirty(false);
+            if (
+              pdfSelectedOverlayIdRef.current &&
+              !baseOverlays.some((ov) => ov.id === pdfSelectedOverlayIdRef.current)
+            ) {
+              pdfSelectedOverlayIdRef.current = null;
+              setPdfSelectedOverlayId(null);
+            }
             resetPdfFormHistory();
           } else {
-            // Preserve any form edits made while export/re-verification was in flight
+            // Preserve any form or overlay edits made while export/re-verification was in flight
             const newerFields = new Set<string>();
             for (const [fieldName, rev] of pdfFieldEditRevsRef.current.entries()) {
               if (rev > editRevAtStart) {
@@ -1016,20 +1223,31 @@ const OrbAppInner: React.FC = () => {
                 pdfFieldEditRevsRef.current.delete(fieldName);
               }
             }
-            const merged = cloneFormValuesMap(baseForms);
-            const latest = pdfFormValuesRef.current;
+            const mergedForms = cloneFormValuesMap(baseForms);
+            const latestForms = pdfFormValuesRef.current;
             for (const fieldName of newerFields) {
-              if (fieldName in latest) {
-                merged[fieldName] = cloneFormValue(latest[fieldName]);
+              if (fieldName in latestForms) {
+                mergedForms[fieldName] = cloneFormValue(latestForms[fieldName]);
               }
             }
-            pdfFormValuesRef.current = merged;
-            setPdfFormValues(merged);
-            setPdfDirtyFields(computeDirtyFields(baseForms, merged));
+            pdfFormValuesRef.current = mergedForms;
+            setPdfFormValues(mergedForms);
+            setPdfDirtyFields(computeDirtyFields(baseForms, mergedForms));
+
+            const mergedOverlays =
+              pdfOverlaysEditRevRef.current > editRevAtStart
+                ? cloneOverlays(pdfOverlaysRef.current)
+                : baseOverlays;
+            pdfOverlaysRef.current = mergedOverlays;
+            setPdfOverlays(mergedOverlays);
+            setPdfOverlaysDirty(!overlaysEqual(baseOverlays, mergedOverlays));
           }
 
+          const parts: string[] = [];
+          if (updates.length > 0) parts.push(`${updates.length} field(s)`);
+          if (overlaysDirtyNow) parts.push(`${currentOverlays.length} overlay(s)`);
           setStatusNotice(
-            `Exported ${outName} via PDF incremental update (${updates.length} field(s) saved).`,
+            `Exported ${outName} via PDF incremental update (${parts.join(' and ')} saved).`,
           );
         } else {
           setStatusNotice(`Exported ${outName}`);
@@ -1140,10 +1358,65 @@ const OrbAppInner: React.FC = () => {
     }
   }, []);
 
-  // Global keyboard shortcuts (Ctrl/Cmd+N, O, S, P, F, H, Z, Y)
+  // Global keyboard shortcuts (Ctrl/Cmd+N, O, S, P, F, H, Z, Y + PDF overlay Esc/Delete/Arrows)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
+      const target = e.target as HTMLElement | null;
+      const inEditable =
+        target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      // Non-modifier shortcuts for PDF Fill & Overlay
+      if (!mod && !e.altKey && docRef.current?.kind === 'pdf') {
+        if (e.key === 'Escape') {
+          const hadTool = pdfActiveOverlayToolRef.current !== 'select';
+          const hadSel = pdfSelectedOverlayIdRef.current !== null;
+          if (hadTool || hadSel) {
+            e.preventDefault();
+            if (target?.id?.startsWith('pdf-overlay-input-')) {
+              target.blur();
+            }
+            setPdfActiveOverlayTool('select');
+            setPdfSelectedOverlayId(null);
+            return;
+          }
+        }
+
+        const selectedId = pdfSelectedOverlayIdRef.current;
+        if (selectedId && !inEditable) {
+          if (e.key === 'Delete' || e.key === 'Backspace') {
+            e.preventDefault();
+            handleDeletePdfOverlay(selectedId);
+            return;
+          }
+          if (
+            e.key === 'ArrowUp' ||
+            e.key === 'ArrowDown' ||
+            e.key === 'ArrowLeft' ||
+            e.key === 'ArrowRight'
+          ) {
+            const ov = pdfOverlaysRef.current.find((item) => item.id === selectedId);
+            const page = ov ? docRef.current.inspection.pages[ov.pageIndex] : undefined;
+            if (ov && page) {
+              e.preventDefault();
+              const step = e.shiftKey ? 5 : 1;
+              const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+              const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+              const nextRect = nudgeOverlayRect(ov, dx, dy, page);
+              handleUpdatePdfOverlay(
+                selectedId,
+                { rect: nextRect },
+                { recordHistory: true, coalesceKey: `overlay-nudge:${selectedId}` },
+              );
+              return;
+            }
+          }
+        }
+      }
+
       if (!mod || e.altKey) return;
       const key = e.key.toLowerCase();
 
@@ -1162,7 +1435,7 @@ const OrbAppInner: React.FC = () => {
         void handleExportDocx();
         return;
       }
-      if (key === 's' && docRef.current?.kind === 'pdf' && docRef.current.inspection.hasForms) {
+      if (key === 's' && docRef.current?.kind === 'pdf') {
         e.preventDefault();
         void handleExportPdf('incremental');
         return;
@@ -1180,7 +1453,6 @@ const OrbAppInner: React.FC = () => {
         return;
       }
       if (docRef.current?.kind === 'word' && wordEditMode) {
-        const target = e.target as HTMLElement | null;
         const inPlainInput =
           target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA';
         if (!inPlainInput) {
@@ -1196,8 +1468,7 @@ const OrbAppInner: React.FC = () => {
           }
         }
       }
-      if (docRef.current?.kind === 'pdf' && docRef.current.inspection.hasForms) {
-        const target = e.target as HTMLElement | null;
+      if (docRef.current?.kind === 'pdf') {
         const inTextInput =
           target?.tagName === 'TEXTAREA' ||
           (target?.tagName === 'INPUT' &&
@@ -1219,6 +1490,7 @@ const OrbAppInner: React.FC = () => {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    handleDeletePdfOverlay,
     handleExportDocx,
     handleExportPdf,
     handleNewDocument,
@@ -1226,6 +1498,7 @@ const OrbAppInner: React.FC = () => {
     handlePdfUndo,
     handleRedo,
     handleUndo,
+    handleUpdatePdfOverlay,
     wordEditMode,
   ]);
 
@@ -1458,6 +1731,7 @@ const OrbAppInner: React.FC = () => {
           {showOutline && (
             <OutlineSidebar
               document={doc}
+              overlayCount={doc.kind === 'pdf' ? pdfOverlays.length : 0}
               onJumpToBlock={handleJumpToBlock}
               onJumpToPage={handleJumpToPage}
             />
@@ -1506,6 +1780,17 @@ const OrbAppInner: React.FC = () => {
                 dirtyFields={pdfDirtyFields}
                 highlightFields={pdfHighlightFields}
                 activeFieldName={pdfActiveFieldName}
+                overlays={pdfOverlays}
+                activeOverlayTool={pdfActiveOverlayTool}
+                selectedOverlayId={pdfSelectedOverlayId}
+                overlayDefaultStyle={pdfOverlayDefaultStyle}
+                onOverlayToolChange={setPdfActiveOverlayTool}
+                onOverlayDefaultStyleChange={handleOverlayDefaultStyleChange}
+                onSelectOverlay={setPdfSelectedOverlayId}
+                onAddOverlay={handleAddPdfOverlay}
+                onUpdateOverlay={handleUpdatePdfOverlay}
+                onDeleteOverlay={handleDeletePdfOverlay}
+                onDuplicateOverlay={handleDuplicatePdfOverlay}
                 onFieldChange={handlePdfFieldChange}
                 onActiveFieldChange={setPdfActiveFieldName}
                 onVisiblePageChange={setCurrentPage}
@@ -1527,6 +1812,11 @@ const OrbAppInner: React.FC = () => {
               activeFieldName={pdfActiveFieldName}
               highlightFields={pdfHighlightFields}
               onToggleHighlightFields={() => setPdfHighlightFields((v) => !v)}
+              overlays={pdfOverlays}
+              overlaysDirty={pdfOverlaysDirty}
+              selectedOverlayId={pdfSelectedOverlayId}
+              onFocusOverlay={handleFocusPdfOverlay}
+              onDeleteOverlay={handleDeletePdfOverlay}
               canUndoForms={pdfUndoDepth > 0}
               canRedoForms={pdfRedoDepth > 0}
               onUndoForms={handlePdfUndo}
@@ -1556,6 +1846,7 @@ const OrbAppInner: React.FC = () => {
             <span>
               PDF {doc.inspection.pdfVersion} · {doc.inspection.pageCount} page(s) ·{' '}
               {doc.inspection.signatures.length} signature(s)
+              {pdfOverlays.length > 0 ? ` · ${pdfOverlays.length} overlay(s)` : ''}
             </span>
           )}
           {(doc?.kind === 'markdown' || doc?.kind === 'word') && (
