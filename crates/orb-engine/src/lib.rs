@@ -260,6 +260,13 @@ pub fn list_samples() -> Vec<SampleDescriptor> {
             description: "Modified signed PDF demonstrating cryptographic byte-range tamper detection.".into(),
         },
         SampleDescriptor {
+            id: "dynamic-xfa-pdf".into(),
+            label: "Dynamic XFA Form (.pdf)".into(),
+            filename: "orb-travel-reimbursement-xfa.pdf".into(),
+            format: DocumentFormat::Pdf,
+            description: "Adobe LiveCycle / Dynamic XFA form parsed locally for interactive editing, XML datasets save, and flattened PDF export.".into(),
+        },
+        SampleDescriptor {
             id: "sample-docx".into(),
             label: "Word Document (.docx)".into(),
             filename: "orb-architecture-brief.docx".into(),
@@ -302,6 +309,11 @@ pub fn generate_sample(sample_id: &str) -> Result<GeneratedSample, EngineError> 
                 hint_pem: Some(sample.signer_cert_pem),
             })
         }
+        "dynamic-xfa-pdf" => Ok(GeneratedSample {
+            filename: "orb-travel-reimbursement-xfa.pdf".into(),
+            bytes: orb_pdf::fixture::generate_dynamic_xfa_form_pdf(),
+            hint_pem: None,
+        }),
         "sample-docx" => {
             let bytes = build_sample_docx()?;
             Ok(GeneratedSample {
@@ -611,7 +623,12 @@ mod tests {
             match (&sample_desc.format, &opened) {
                 (DocumentFormat::Pdf, OpenedDocument::Pdf { inspection }) => {
                     assert!(inspection.page_count >= 1);
-                    assert!(inspection.has_signatures);
+                    if sample_desc.id == "dynamic-xfa-pdf" {
+                        assert!(inspection.has_forms);
+                        assert!(inspection.xfa_form.is_some());
+                    } else {
+                        assert!(inspection.has_signatures);
+                    }
                 }
                 (DocumentFormat::Docx, OpenedDocument::Word { word_format, ir }) => {
                     assert_eq!(*word_format, WordFormat::Docx);
@@ -664,6 +681,53 @@ mod tests {
             OpenedDocument::Pdf { inspection } => {
                 assert!(!inspection.has_forms);
                 assert!(inspection.form_fields.is_empty());
+            }
+            _ => panic!("expected pdf"),
+        }
+    }
+
+    #[test]
+    fn exports_dynamic_xfa_incremental_and_flattened_via_engine() {
+        let sample = generate_sample("dynamic-xfa-pdf").expect("generate xfa sample");
+        let opened = open_document(&sample.bytes, Some(&sample.filename), &[]).expect("open xfa");
+        let json = serde_json::to_string(&opened).expect("serialize xfa");
+        assert!(json.contains("\"xfaForm\""));
+        assert!(json.contains("\"dynamic\""));
+        assert!(json.contains("\"fieldId\""));
+        assert!(json.contains("Grace Hopper"));
+
+        let updates = vec![
+            FormFieldUpdate {
+                field_name: "ApplicationForm.EmployeeInfo.FullName".into(),
+                value: orb_pdf::FormFieldValue::Text("Dorothy Vaughan".into()),
+            },
+            FormFieldUpdate {
+                field_name: "ApplicationForm.ExpenseDetails.TravelClass".into(),
+                value: orb_pdf::FormFieldValue::Choice("INTL".into()),
+            },
+        ];
+
+        let incremental = export_pdf_forms_with_mode(
+            &sample.bytes,
+            &updates,
+            orb_pdf::PdfExportMode::Incremental,
+        )
+        .expect("xfa incremental export");
+        assert!(incremental.starts_with(&sample.bytes));
+        let reopened =
+            open_document(&incremental, Some("xfa.filled.pdf"), &[]).expect("reopen xfa");
+        let reopened_json = serde_json::to_string(&reopened).expect("serialize reopened");
+        assert!(reopened_json.contains("Dorothy Vaughan"));
+        assert!(reopened_json.contains("\"INTL\""));
+
+        let flattened = export_pdf_forms_flattened(&sample.bytes, &updates).expect("xfa flatten");
+        let opened_flat =
+            open_document(&flattened, Some("xfa.flattened.pdf"), &[]).expect("reopen flat xfa");
+        match opened_flat {
+            OpenedDocument::Pdf { inspection } => {
+                assert!(!inspection.has_forms);
+                assert!(inspection.xfa_form.is_none());
+                assert!(inspection.page_count >= 1);
             }
             _ => panic!("expected pdf"),
         }

@@ -2,6 +2,7 @@ pub mod fixture;
 pub mod forms;
 pub mod signature;
 pub mod trust;
+pub mod xfa;
 
 use lopdf::{Document, Object};
 use orb_ir::{Diagnostic, DiagnosticSeverity};
@@ -16,6 +17,7 @@ pub use signature::{
     CertificateInfo, CoverageStatus, IntegrityStatus, PdfSignatureReport,
 };
 pub use trust::{CertificateTrustProvider, TrustEvaluation, TrustStatus, WebTrustProvider};
+pub use xfa::{XfaField, XfaFormDocument, XfaFormKind, XfaItem, XfaSection};
 
 #[derive(Debug, Error)]
 pub enum PdfError {
@@ -51,6 +53,7 @@ pub struct PdfInspection {
     pub pages: Vec<PdfPageMetrics>,
     pub outline: Vec<PdfOutlineItem>,
     pub form_fields: Vec<PdfFormField>,
+    pub xfa_form: Option<XfaFormDocument>,
     pub signatures: Vec<PdfSignatureReport>,
     pub has_signatures: bool,
     pub has_forms: bool,
@@ -105,31 +108,54 @@ pub fn inspect_pdf(
     let signatures = signature::inspect_signatures(raw_bytes, &doc, &pages, trust_provider);
 
     let has_signatures = !signatures.is_empty();
-    let has_forms = form_fields
-        .iter()
-        .any(|f| f.field_type != FormFieldType::Signature && !f.hidden);
+    let has_acroform = forms::has_visible_acroform_fields(&form_fields);
+    let xfa_form = xfa::extract_xfa_form(&doc, has_acroform);
+    let has_xfa_fields = xfa_form
+        .as_ref()
+        .map(|x| {
+            x.fields
+                .iter()
+                .any(|f| f.field_type != FormFieldType::Signature)
+        })
+        .unwrap_or(false);
+    let has_forms = has_acroform || has_xfa_fields;
 
-    if has_xfa_form(&doc) {
-        if has_forms {
+    if xfa::has_xfa(&doc) {
+        if has_acroform {
             diagnostics.push(Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: "PDF_XFA_HYBRID".into(),
                 message: "This PDF includes both AcroForm and legacy XFA definitions. Exporting updates the AcroForm fields and clears stale XFA overrides so filled values display reliably across PDF viewers.".into(),
             });
+        } else if has_xfa_fields {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Info,
+                code: "PDF_XFA_DYNAMIC".into(),
+                message: "This PDF uses a Dynamic XFA form. Orb parsed its XFA template and datasets for interactive editing. Export Editable PDF updates the embedded XFA datasets incrementally, while Export Flattened PDF renders a standalone standard PDF readable in any viewer.".into(),
+            });
         } else {
             diagnostics.push(Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: "PDF_XFA_ONLY".into(),
-                message: "This PDF uses a dynamic XFA form without standard AcroForm fields. Dynamic XFA-only forms are not yet editable.".into(),
+                message: "This PDF contains an XFA package without parseable interactive fields.".into(),
             });
         }
     }
 
-    if has_signatures && !form_fields.is_empty() {
-        let fillable = form_fields
+    if has_signatures && has_forms {
+        let fillable_acro = form_fields
             .iter()
             .any(|f| f.field_type != FormFieldType::Signature && !f.read_only && !f.hidden);
-        if fillable {
+        let fillable_xfa = !has_acroform
+            && xfa_form
+                .as_ref()
+                .map(|x| {
+                    x.fields
+                        .iter()
+                        .any(|f| f.field_type != FormFieldType::Signature && !f.read_only)
+                })
+                .unwrap_or(false);
+        if fillable_acro || fillable_xfa {
             diagnostics.push(Diagnostic {
                 severity: DiagnosticSeverity::Warning,
                 code: "PDF_SIGNED_WITH_FORMS".into(),
@@ -138,8 +164,10 @@ pub fn inspect_pdf(
         }
     }
 
+    let xfa_title = xfa_form.as_ref().and_then(|x| x.title.clone());
+
     Ok(PdfInspection {
-        title: title.or(fallback_title),
+        title: title.or(xfa_title).or(fallback_title),
         author,
         subject,
         pdf_version: doc.version.clone(),
@@ -147,26 +175,12 @@ pub fn inspect_pdf(
         pages,
         outline,
         form_fields,
+        xfa_form,
         signatures,
         has_signatures,
         has_forms,
         diagnostics,
     })
-}
-
-fn has_xfa_form(doc: &Document) -> bool {
-    let Ok(catalog) = doc.catalog() else {
-        return false;
-    };
-    let Ok(af_obj) = catalog.get(b"AcroForm") else {
-        return false;
-    };
-    let af_dict = match af_obj {
-        Object::Reference(id) => doc.get_dictionary(*id).ok(),
-        Object::Dictionary(d) => Some(d),
-        _ => None,
-    };
-    af_dict.map(|af| af.has(b"XFA")).unwrap_or(false)
 }
 
 fn extract_info_metadata(doc: &Document) -> (Option<String>, Option<String>, Option<String>) {

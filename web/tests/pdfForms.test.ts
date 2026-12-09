@@ -1,13 +1,16 @@
 import { describe, expect, it } from 'vitest';
-import type { FormFieldValue, PdfFormField } from '../src/types';
+import type { FormFieldValue, PdfFormField, PdfInspection } from '../src/types';
 import {
   buildInitialFormValues,
+  buildInitialInspectionFormValues,
   buildPdfExportFilename,
   computeCombGeometry,
   computeDirtyFields,
   formatFormFieldValue,
   formValuesEqual,
+  groupInspectionFormFields,
   groupLogicalFormFields,
+  isDynamicXfaInspection,
   isFormValueEmpty,
   resolveChoiceOptions,
   summarizeFormProgress,
@@ -78,6 +81,7 @@ describe('pdfForms helpers', () => {
     expect(isFormValueEmpty({ kind: 'bool', value: false })).toBe(true);
     expect(isFormValueEmpty({ kind: 'bool', value: true })).toBe(false);
     expect(isFormValueEmpty({ kind: 'choice', value: 'Off' })).toBe(true);
+    expect(isFormValueEmpty({ kind: 'choice', value: 'off' })).toBe(true);
     expect(isFormValueEmpty({ kind: 'choice', value: '' })).toBe(true);
     expect(isFormValueEmpty({ kind: 'choice', value: 'Standard' })).toBe(false);
     expect(isFormValueEmpty({ kind: 'multiChoice', value: [] })).toBe(true);
@@ -220,5 +224,149 @@ describe('pdfForms helpers', () => {
     expect(geom.fontSize).toBeLessThanOrEqual(18);
     expect(geom.letterSpacing).toBeGreaterThan(0);
     expect(geom.paddingLeft).toBeGreaterThan(0);
+  });
+
+  it('handles Dynamic XFA inspection grouping, initial values, radio labels, and progress summary', () => {
+    const inspection: PdfInspection = {
+      title: 'Travel Form',
+      author: null,
+      subject: null,
+      pdfVersion: '1.7',
+      pageCount: 1,
+      pages: [
+        {
+          pageIndex: 0,
+          width: 612,
+          height: 792,
+          mediaBox: [0, 0, 612, 792],
+          cropBox: [0, 0, 612, 792],
+          rotation: 0,
+        },
+      ],
+      outline: [],
+      formFields: [],
+      xfaForm: {
+        kind: 'dynamic',
+        title: 'Travel Form',
+        xfaVersion: '3.3',
+        hasDatasets: true,
+        sections: [
+          {
+            id: 'xfa-sec-1',
+            title: 'Employee Info',
+            items: [
+              { kind: 'fieldRef', fieldId: 'xfa-f-1' },
+              { kind: 'fieldRef', fieldId: 'xfa-f-2' },
+              { kind: 'fieldRef', fieldId: 'xfa-f-3' },
+            ],
+          },
+        ],
+        fields: [
+          {
+            id: 'xfa-f-1',
+            name: 'Form.EmployeeInfo.FullName',
+            dataPath: ['Form', 'EmployeeInfo', 'FullName'],
+            label: 'Full Name',
+            tooltip: 'Legal name',
+            sectionId: 'xfa-sec-1',
+            sectionTitle: 'Employee Info',
+            fieldType: 'text',
+            value: { kind: 'text', value: '' },
+            readOnly: false,
+            required: true,
+            multiline: false,
+            password: false,
+            comb: false,
+            maxLen: null,
+            editable: false,
+            multiSelect: false,
+            alignment: 'left',
+            inputHint: null,
+            onValue: null,
+            offValue: null,
+            choiceOptions: [],
+          },
+          {
+            id: 'xfa-f-2',
+            name: 'Form.EmployeeInfo.Tier',
+            dataPath: ['Form', 'EmployeeInfo', 'Tier'],
+            label: 'Approval Tier',
+            tooltip: null,
+            sectionId: 'xfa-sec-1',
+            sectionTitle: 'Employee Info',
+            fieldType: 'radio',
+            value: { kind: 'choice', value: 'INTL' },
+            readOnly: false,
+            required: true,
+            multiline: false,
+            password: false,
+            comb: false,
+            maxLen: null,
+            editable: false,
+            multiSelect: false,
+            alignment: 'left',
+            inputHint: null,
+            onValue: null,
+            offValue: null,
+            choiceOptions: [
+              { exportValue: 'STD', label: 'Standard Domestic' },
+              { exportValue: 'INTL', label: 'International' },
+            ],
+          },
+          {
+            id: 'xfa-f-3',
+            name: 'Form.EmployeeInfo.Sig',
+            dataPath: ['Form', 'EmployeeInfo', 'Sig'],
+            label: 'Signature',
+            tooltip: null,
+            sectionId: 'xfa-sec-1',
+            sectionTitle: 'Employee Info',
+            fieldType: 'signature',
+            value: { kind: 'none' },
+            readOnly: true,
+            required: false,
+            multiline: false,
+            password: false,
+            comb: false,
+            maxLen: null,
+            editable: false,
+            multiSelect: false,
+            alignment: 'left',
+            inputHint: 'signature',
+            onValue: null,
+            offValue: null,
+            choiceOptions: [],
+          },
+        ],
+      },
+      signatures: [],
+      hasSignatures: false,
+      hasForms: true,
+      diagnostics: [],
+    };
+
+    expect(isDynamicXfaInspection(inspection)).toBe(true);
+    const initial = buildInitialInspectionFormValues(inspection);
+    expect(Object.keys(initial)).toEqual([
+      'Form.EmployeeInfo.FullName',
+      'Form.EmployeeInfo.Tier',
+    ]);
+    const grouped = groupInspectionFormFields(inspection);
+    expect(grouped).toHaveLength(2);
+    expect(grouped[0].isXfa).toBe(true);
+    expect(grouped[0].sectionTitle).toBe('Employee Info');
+    expect(formatFormFieldValue(grouped[1].primaryField, initial['Form.EmployeeInfo.Tier'])).toBe(
+      'International',
+    );
+
+    const summary = summarizeFormProgress(grouped, initial, new Set());
+    expect(summary).toEqual({
+      total: 2,
+      fillable: 2,
+      filled: 1,
+      requiredTotal: 2,
+      requiredMissing: 1,
+      dirtyCount: 0,
+    });
   });
 });

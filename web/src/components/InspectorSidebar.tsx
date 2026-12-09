@@ -7,7 +7,8 @@ import type {
 } from '../types';
 import {
   formatFormFieldValue,
-  groupLogicalFormFields,
+  groupInspectionFormFields,
+  isDynamicXfaInspection,
   isFormValueEmpty,
   summarizeFormProgress,
 } from '../utils/pdfForms';
@@ -107,8 +108,10 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   const [expandedCertId, setExpandedCertId] = useState<string | null>(null);
   const [fieldFilter, setFieldFilter] = useState('');
 
+  const isDynamicXfa = doc.kind === 'pdf' && isDynamicXfaInspection(doc.inspection);
+
   const logicalFields = useMemo(
-    () => (doc.kind === 'pdf' ? groupLogicalFormFields(doc.inspection.formFields) : []),
+    () => (doc.kind === 'pdf' ? groupInspectionFormFields(doc.inspection) : []),
     [doc],
   );
 
@@ -124,7 +127,8 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
       (f) =>
         f.name.toLowerCase().includes(q) ||
         f.label.toLowerCase().includes(q) ||
-        f.fieldType.toLowerCase().includes(q),
+        f.fieldType.toLowerCase().includes(q) ||
+        (f.sectionTitle?.toLowerCase().includes(q) ?? false),
     );
   }, [logicalFields, fieldFilter]);
 
@@ -356,7 +360,9 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
         {activeTab === 'forms' && (
           <>
             {logicalFields.length === 0 ? (
-              <p className="orb-empty-note">No fillable AcroForm fields found in this PDF.</p>
+              <p className="orb-empty-note">
+                No fillable AcroForm or XFA fields found in this PDF.
+              </p>
             ) : (
               <>
                 <div className="orb-sig-card orb-form-summary-card">
@@ -367,6 +373,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                     </span>
                   </div>
                   <div className="orb-form-badges">
+                    {isDynamicXfa && <span className="orb-badge positive">Dynamic XFA</span>}
                     {summary.dirtyCount > 0 && (
                       <span className="orb-badge warning">{summary.dirtyCount} unsaved</span>
                     )}
@@ -398,7 +405,11 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                       className="orb-btn"
                       disabled={exportBusy}
                       onClick={() => onExportPdf('flattened')}
-                      title="Bake filled form values into page content so fields are no longer editable"
+                      title={
+                        isDynamicXfa
+                          ? 'Render filled Dynamic XFA form into a standalone multi-page standard PDF readable in any viewer'
+                          : 'Bake filled form values into page content so fields are no longer editable'
+                      }
                     >
                       <DownloadIcon />
                       <span>Export Flattened PDF</span>
@@ -462,7 +473,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                       id="orb-form-field-filter"
                       type="search"
                       className="orb-form-filter-input"
-                      placeholder="Filter fields by name or type…"
+                      placeholder="Filter fields by name, section, or type…"
                       value={fieldFilter}
                       onChange={(e) => setFieldFilter(e.target.value)}
                       aria-label="Filter form fields"
@@ -479,6 +490,9 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                     const val = formValues[lf.name] ?? lf.primaryField.value;
                     const missingReq = lf.required && isFormValueEmpty(val);
                     const displayVal = formatFormFieldValue(lf.primaryField, val, lf.widgets);
+                    const locationLabel = lf.isXfa
+                      ? lf.sectionTitle || 'XFA'
+                      : `p.${lf.pageIndex + 1}`;
                     return (
                       <div
                         key={lf.name}
@@ -494,7 +508,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                           <div className="orb-sig-sub">
                             {lf.fieldType}
                             {lf.primaryField.comb ? ' (comb)' : ''}
-                            {lf.primaryField.multiSelect ? ' (multi)' : ''} · p.{lf.pageIndex + 1} ·{' '}
+                            {lf.primaryField.multiSelect ? ' (multi)' : ''} · {locationLabel} ·{' '}
                             {displayVal}
                           </div>
                         </div>

@@ -12,7 +12,12 @@ import type {
   PdfPageMetrics,
   PdfSignatureReport,
 } from '../types';
-import { computeCombGeometry, resolveChoiceOptions } from '../utils/pdfForms';
+import {
+  computeCombGeometry,
+  isDynamicXfaInspection,
+  resolveChoiceOptions,
+} from '../utils/pdfForms';
+import { XfaFormWorkspace } from './XfaFormWorkspace';
 
 export interface FocusFieldRequest {
   fieldId: string;
@@ -566,14 +571,23 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
   const rendererRef = useRef<PdfPageRenderer | null>(null);
   const [rendererVersion, setRendererVersion] = useState(0);
   const [renderError, setRenderError] = useState<string | null>(null);
+  const [xfaViewMode, setXfaViewMode] = useState<'form' | 'raw'>('form');
   const pageElsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lastFocusNonceRef = useRef<number | null>(null);
+
+  const isDynamicXfa = isDynamicXfaInspection(inspection);
 
   if (!rendererRef.current) {
     rendererRef.current = new PdfJsPageRenderer();
   }
 
   useEffect(() => {
+    setXfaViewMode('form');
+  }, [rawPdf]);
+
+  useEffect(() => {
+    if (isDynamicXfa && xfaViewMode === 'form') return;
     let cancelled = false;
     const renderer = rendererRef.current!;
     setRenderError(null);
@@ -593,7 +607,7 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [rawPdf]);
+  }, [rawPdf, isDynamicXfa, xfaViewMode]);
 
   useEffect(() => {
     const renderer = rendererRef.current;
@@ -611,22 +625,36 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
   }, [jumpToPageRequest]);
 
   useEffect(() => {
-    if (!focusFieldRequest) return;
-    const targetInput = document.getElementById(
-      `pdf-field-${focusFieldRequest.fieldId}`,
-    ) as HTMLElement | null;
-    if (targetInput) {
-      targetInput.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
-      targetInput.focus({ preventScroll: true });
-      return;
+    if (!focusFieldRequest || lastFocusNonceRef.current === focusFieldRequest.nonce) return;
+    lastFocusNonceRef.current = focusFieldRequest.nonce;
+    if (isDynamicXfa) {
+      setXfaViewMode('form');
     }
-    const pageEl = pageElsRef.current.get(focusFieldRequest.pageIndex);
-    if (pageEl) {
-      pageEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  }, [focusFieldRequest]);
+    const focusNow = () => {
+      const targetInput = document.getElementById(
+        `pdf-field-${focusFieldRequest.fieldId}`,
+      ) as HTMLElement | null;
+      if (targetInput) {
+        targetInput.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+        targetInput.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    };
+    if (focusNow()) return;
+    const raf = window.requestAnimationFrame(() => {
+      if (!focusNow()) {
+        const pageEl = pageElsRef.current.get(focusFieldRequest.pageIndex);
+        if (pageEl) {
+          pageEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [focusFieldRequest, isDynamicXfa]);
 
   useEffect(() => {
+    if (isDynamicXfa && xfaViewMode === 'form') return;
     const container = scrollRef.current;
     if (!container) return;
     const observer = new IntersectionObserver(
@@ -653,7 +681,7 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
       observer.observe(el);
     }
     return () => observer.disconnect();
-  }, [inspection.pages.length, onVisiblePageChange, rendererVersion]);
+  }, [inspection.pages.length, onVisiblePageChange, rendererVersion, isDynamicXfa, xfaViewMode]);
 
   const fieldsByPage = useMemo(() => {
     const map = new Map<number, PdfFormField[]>();
@@ -677,6 +705,39 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
 
   return (
     <>
+      {isDynamicXfa && inspection.xfaForm && (
+        <div className="orb-xfa-modebar" role="region" aria-label="Dynamic XFA view mode">
+          <div className="orb-xfa-modebar-info">
+            <span className="orb-badge positive">Dynamic XFA</span>
+            <span>
+              Interactive form parsed from embedded XFA template &amp; datasets
+            </span>
+          </div>
+          <div className="orb-xfa-modebar-tabs" role="tablist" aria-label="XFA view switcher">
+            <button
+              id="orb-xfa-view-form"
+              type="button"
+              role="tab"
+              aria-selected={xfaViewMode === 'form'}
+              className={`orb-xfa-mode-btn ${xfaViewMode === 'form' ? 'is-active' : ''}`}
+              onClick={() => setXfaViewMode('form')}
+            >
+              Interactive Form
+            </button>
+            <button
+              id="orb-xfa-view-raw"
+              type="button"
+              role="tab"
+              aria-selected={xfaViewMode === 'raw'}
+              className={`orb-xfa-mode-btn ${xfaViewMode === 'raw' ? 'is-active' : ''}`}
+              onClick={() => setXfaViewMode('raw')}
+            >
+              Raw PDF Pages
+            </button>
+          </div>
+        </div>
+      )}
+
       {inspection.hasSignatures && dirtyFields.size > 0 && (
         <div className="orb-banner warning" role="status">
           <span>
@@ -687,34 +748,48 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
         </div>
       )}
 
-      {renderError && (
+      {renderError && (!isDynamicXfa || xfaViewMode === 'raw') && (
         <div className="orb-banner danger" role="alert">
           <span>PDF renderer error: {renderError}</span>
         </div>
       )}
 
-      <div ref={scrollRef} className="orb-pdf-scroll">
-        {rendererVersion > 0 &&
-          inspection.pages.map((metrics) => (
-            <PdfPageView
-              key={`${metrics.pageIndex}-${rendererVersion}`}
-              renderer={rendererRef.current!}
-              rendererVersion={rendererVersion}
-              metrics={metrics}
-              scale={scale}
-              fields={fieldsByPage.get(metrics.pageIndex) ?? []}
-              signatures={inspection.signatures}
-              formValues={formValues}
-              dirtyFields={dirtyFields}
-              highlightFields={highlightFields}
-              activeFieldName={activeFieldName}
-              onFieldChange={onFieldChange}
-              onActiveFieldChange={onActiveFieldChange}
-              onSelectSignature={onSelectSignature}
-              registerPageEl={registerPageEl}
-            />
-          ))}
-      </div>
+      {isDynamicXfa && xfaViewMode === 'form' && inspection.xfaForm ? (
+        <XfaFormWorkspace
+          xfaForm={inspection.xfaForm}
+          documentTitle={inspection.title}
+          zoom={zoom}
+          formValues={formValues}
+          dirtyFields={dirtyFields}
+          highlightFields={highlightFields}
+          activeFieldName={activeFieldName}
+          onFieldChange={onFieldChange}
+          onActiveFieldChange={onActiveFieldChange}
+        />
+      ) : (
+        <div ref={scrollRef} className="orb-pdf-scroll">
+          {rendererVersion > 0 &&
+            inspection.pages.map((metrics) => (
+              <PdfPageView
+                key={`${metrics.pageIndex}-${rendererVersion}`}
+                renderer={rendererRef.current!}
+                rendererVersion={rendererVersion}
+                metrics={metrics}
+                scale={scale}
+                fields={fieldsByPage.get(metrics.pageIndex) ?? []}
+                signatures={inspection.signatures}
+                formValues={formValues}
+                dirtyFields={dirtyFields}
+                highlightFields={highlightFields}
+                activeFieldName={activeFieldName}
+                onFieldChange={onFieldChange}
+                onActiveFieldChange={onActiveFieldChange}
+                onSelectSignature={onSelectSignature}
+                registerPageEl={registerPageEl}
+              />
+            ))}
+        </div>
+      )}
     </>
   );
 };

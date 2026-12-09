@@ -25,7 +25,7 @@ import type {
 } from './types';
 import { replaceExtension, triggerBlobDownload } from './utils/download';
 import {
-  buildInitialFormValues,
+  buildInitialInspectionFormValues,
   buildPdfExportFilename,
   cloneFormValue,
   cloneFormValuesMap,
@@ -291,7 +291,7 @@ const OrbAppInner: React.FC = () => {
         }
       } else if (opened.kind === 'pdf') {
         setShowOutline(true);
-        const initialForms = buildInitialFormValues(opened.inspection.formFields);
+        const initialForms = buildInitialInspectionFormValues(opened.inspection);
         pdfInitialFormValuesRef.current = cloneFormValuesMap(initialForms);
         pdfFormValuesRef.current = initialForms;
         setPdfFormValues(initialForms);
@@ -997,7 +997,7 @@ const OrbAppInner: React.FC = () => {
             setDoc(nextDoc);
           }
 
-          const baseForms = buildInitialFormValues(inspected.formFields);
+          const baseForms = buildInitialInspectionFormValues(inspected);
           pdfInitialFormValuesRef.current = cloneFormValuesMap(baseForms);
 
           if (pdfEditRevRef.current === editRevAtStart) {

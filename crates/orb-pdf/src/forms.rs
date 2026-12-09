@@ -168,7 +168,7 @@ fn resolve_inherited_int(doc: &Document, mut oid: ObjectId, key: &[u8]) -> Optio
     None
 }
 
-fn resolve_dict_entry<'a>(
+pub(crate) fn resolve_dict_entry<'a>(
     doc: &'a Document,
     dict: &'a Dictionary,
     key: &[u8],
@@ -177,7 +177,7 @@ fn resolve_dict_entry<'a>(
     resolve_object(doc, raw)
 }
 
-fn resolve_dict_dict<'a>(
+pub(crate) fn resolve_dict_dict<'a>(
     doc: &'a Document,
     dict: &'a Dictionary,
     key: &[u8],
@@ -188,7 +188,7 @@ fn resolve_dict_dict<'a>(
     }
 }
 
-fn resolve_dict_array<'a>(
+pub(crate) fn resolve_dict_array<'a>(
     doc: &'a Document,
     dict: &'a Dictionary,
     key: &[u8],
@@ -199,7 +199,7 @@ fn resolve_dict_array<'a>(
     }
 }
 
-fn resolve_dict_name<'a>(
+pub(crate) fn resolve_dict_name<'a>(
     doc: &'a Document,
     dict: &'a Dictionary,
     key: &[u8],
@@ -210,7 +210,7 @@ fn resolve_dict_name<'a>(
     }
 }
 
-fn resolve_dict_int(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
+pub(crate) fn resolve_dict_int(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
     match resolve_dict_entry(doc, dict, key)? {
         Object::Integer(i) => Some(*i),
         Object::Real(r) => Some(*r as i64),
@@ -288,11 +288,13 @@ fn apply_dict_inheritance(
 pub fn extract_form_fields(doc: &Document, _pages: &[PdfPageMetrics]) -> Vec<PdfFormField> {
     let mut fields = Vec::new();
     let mut seen_widgets: HashSet<ObjectId> = HashSet::new();
+    let mut visited_nodes: HashSet<ObjectId> = HashSet::new();
 
     // Build reverse map: widget ObjectId -> page_index from each page's /Annots array
     let mut widget_to_page: HashMap<ObjectId, usize> = HashMap::new();
     let mut page_oid_to_index: HashMap<ObjectId, usize> = HashMap::new();
     let mut page_annots_list: Vec<(usize, ObjectId)> = Vec::new();
+    let mut inline_page_annots: Vec<(usize, usize, Dictionary)> = Vec::new();
 
     for (page_idx, (_, page_id)) in doc.get_pages().into_iter().enumerate() {
         page_oid_to_index.insert(page_id, page_idx);
@@ -302,10 +304,16 @@ pub fn extract_form_fields(doc: &Document, _pages: &[PdfPageMetrics]) -> Vec<Pdf
         let Some(annots) = resolve_dict_array(doc, page_dict, b"Annots") else {
             continue;
         };
-        for annot in annots {
-            if let Object::Reference(aid) = annot {
-                widget_to_page.insert(*aid, page_idx);
-                page_annots_list.push((page_idx, *aid));
+        for (annot_idx, annot) in annots.iter().enumerate() {
+            match annot {
+                Object::Reference(aid) => {
+                    widget_to_page.insert(*aid, page_idx);
+                    page_annots_list.push((page_idx, *aid));
+                }
+                Object::Dictionary(d) => {
+                    inline_page_annots.push((page_idx, annot_idx, d.clone()));
+                }
+                _ => {}
             }
         }
     }
@@ -324,27 +332,59 @@ pub fn extract_form_fields(doc: &Document, _pages: &[PdfPageMetrics]) -> Vec<Pdf
             }
             if let Some(top_fields) = resolve_dict_array(doc, af, b"Fields") {
                 for (idx, item) in top_fields.iter().enumerate() {
-                    if let Object::Reference(fid) = item {
-                        walk_field(
-                            doc,
-                            *fid,
-                            "",
-                            &root_inh,
-                            idx,
-                            &widget_to_page,
-                            &page_oid_to_index,
-                            &mut seen_widgets,
-                            &mut fields,
-                            0,
-                        );
+                    match item {
+                        Object::Reference(fid) => {
+                            // If /AcroForm /Fields directly references a child widget that has
+                            // a /Parent, resolve ancestor /Parent inheritance upward first.
+                            let (start_prefix, start_inh) = doc
+                                .get_dictionary(*fid)
+                                .ok()
+                                .filter(|d| d.has(b"Parent"))
+                                .map(|d| resolve_parent_chain_inheritance(doc, Some(*fid), d, &root_inh))
+                                .unwrap_or_else(|| (String::new(), root_inh.clone()));
+                            walk_field(
+                                doc,
+                                *fid,
+                                &start_prefix,
+                                &start_inh,
+                                idx,
+                                &widget_to_page,
+                                &page_oid_to_index,
+                                &mut visited_nodes,
+                                &mut seen_widgets,
+                                &mut fields,
+                                0,
+                            );
+                        }
+                        Object::Dictionary(inline_dict) => {
+                            let (start_prefix, start_inh) = if inline_dict.has(b"Parent") {
+                                resolve_parent_chain_inheritance(doc, None, inline_dict, &root_inh)
+                            } else {
+                                (String::new(), root_inh.clone())
+                            };
+                            walk_inline_field(
+                                doc,
+                                inline_dict,
+                                &start_prefix,
+                                &start_inh,
+                                idx,
+                                &widget_to_page,
+                                &page_oid_to_index,
+                                &mut visited_nodes,
+                                &mut seen_widgets,
+                                &mut fields,
+                                0,
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }
         }
     }
 
-    // Fallback scan: discover any /Subtype /Widget annotations in page /Annots
-    // not linked under /AcroForm /Fields (occurs in some PDF generators).
+    // Fallback scan: discover any widget annotations in page /Annots not linked under /AcroForm /Fields
+    // (including merged fields omitting /Subtype /Widget when /FT is present).
     for (page_idx, aid) in page_annots_list {
         if seen_widgets.contains(&aid) {
             continue;
@@ -352,53 +392,13 @@ pub fn extract_form_fields(doc: &Document, _pages: &[PdfPageMetrics]) -> Vec<Pdf
         let Ok(dict) = doc.get_dictionary(aid) else {
             continue;
         };
-        if resolve_dict_name(doc, dict, b"Subtype") != Some(b"Widget") {
+        let is_widget = resolve_dict_name(doc, dict, b"Subtype") == Some(b"Widget")
+            || dict.has(b"FT")
+            || (dict.has(b"Parent") && dict.has(b"Rect"));
+        if !is_widget {
             continue;
         }
-        // Reconstruct ancestor chain via /Parent
-        let mut ancestors: Vec<ObjectId> = Vec::new();
-        let mut cur = aid;
-        let mut guard: HashSet<ObjectId> = HashSet::new();
-        guard.insert(cur);
-        for _ in 0..12 {
-            let Ok(d) = doc.get_dictionary(cur) else {
-                break;
-            };
-            match d.get(b"Parent").ok() {
-                Some(Object::Reference(pid)) if guard.insert(*pid) => {
-                    ancestors.push(*pid);
-                    cur = *pid;
-                }
-                _ => break,
-            }
-        }
-        ancestors.reverse();
-
-        let mut inh = root_inh.clone();
-        let mut prefix = String::new();
-        let mut terminal_parent: Option<ObjectId> = None;
-        for anc_id in ancestors {
-            let Ok(anc_dict) = doc.get_dictionary(anc_id) else {
-                continue;
-            };
-            if let Some(t) = resolve_pdf_string(doc, anc_dict, b"T") {
-                if prefix.is_empty() {
-                    prefix = t;
-                } else {
-                    prefix = format!("{prefix}.{t}");
-                }
-                terminal_parent = Some(anc_id);
-            }
-            inh = apply_dict_inheritance(doc, anc_dict, &inh);
-        }
-
-        let has_own_t = resolve_pdf_string(doc, dict, b"T").is_some();
-        if !has_own_t {
-            inh.parent_id = terminal_parent;
-        } else {
-            inh.parent_id = None;
-        }
-
+        let (prefix, inh) = resolve_parent_chain_inheritance(doc, Some(aid), dict, &root_inh);
         emit_widget_field(
             doc,
             aid,
@@ -414,12 +414,95 @@ pub fn extract_form_fields(doc: &Document, _pages: &[PdfPageMetrics]) -> Vec<Pdf
         );
     }
 
-    // Post-process mutually-exclusive checkbox groups:
-    // If multiple Checkbox widgets share the same full field name AND have distinct on_state names,
-    // treat them as a mutually-exclusive checkbox group using FormFieldValue::Choice(active_state).
+    // Also inspect any inline widget dictionaries inside page /Annots
+    for (page_idx, annot_idx, dict) in inline_page_annots {
+        let is_widget = resolve_dict_name(doc, &dict, b"Subtype") == Some(b"Widget")
+            || dict.has(b"FT")
+            || (dict.has(b"Parent") && dict.has(b"Rect"));
+        if !is_widget {
+            continue;
+        }
+        let synthetic_oid = (0, (annot_idx as u16).saturating_add(1));
+        let (prefix, inh) = resolve_parent_chain_inheritance(doc, None, &dict, &root_inh);
+        emit_widget_field(
+            doc,
+            synthetic_oid,
+            &dict,
+            &prefix,
+            &inh,
+            annot_idx,
+            Some(page_idx),
+            &widget_to_page,
+            &page_oid_to_index,
+            &mut seen_widgets,
+            &mut fields,
+        );
+    }
+
+    // Post-process mutually-exclusive checkbox groups and radio groups with duplicate on_states
     finalize_checkbox_groups(doc, &mut fields);
+    finalize_radio_groups(&mut fields);
 
     fields
+}
+
+/// Walks upward along `/Parent` references from a widget or child field dictionary to compute
+/// inherited attributes, hierarchical field name prefix, and the terminal `/V`-owning parent ID.
+fn resolve_parent_chain_inheritance(
+    doc: &Document,
+    self_oid: Option<ObjectId>,
+    dict: &Dictionary,
+    root_inh: &InheritedAttrs,
+) -> (String, InheritedAttrs) {
+    let mut ancestors: Vec<ObjectId> = Vec::new();
+    let mut guard: HashSet<ObjectId> = HashSet::new();
+    if let Some(id) = self_oid {
+        guard.insert(id);
+    }
+
+    let mut cur_parent = match dict.get(b"Parent").ok() {
+        Some(Object::Reference(pid)) if guard.insert(*pid) => Some(*pid),
+        _ => None,
+    };
+
+    for _ in 0..14 {
+        let Some(pid) = cur_parent else {
+            break;
+        };
+        ancestors.push(pid);
+        cur_parent = doc
+            .get_dictionary(pid)
+            .ok()
+            .and_then(|d| match d.get(b"Parent").ok() {
+                Some(Object::Reference(next_pid)) if guard.insert(*next_pid) => Some(*next_pid),
+                _ => None,
+            });
+    }
+    ancestors.reverse();
+
+    let mut inh = root_inh.clone();
+    let mut prefix = String::new();
+    let mut terminal_parent: Option<ObjectId> = None;
+    for anc_id in ancestors {
+        let Ok(anc_dict) = doc.get_dictionary(anc_id) else {
+            continue;
+        };
+        if let Some(t) = resolve_pdf_string(doc, anc_dict, b"T") {
+            if prefix.is_empty() {
+                prefix = t;
+            } else {
+                prefix = format!("{prefix}.{t}");
+            }
+            terminal_parent = Some(anc_id);
+        } else if terminal_parent.is_none() {
+            terminal_parent = Some(anc_id);
+        }
+        inh = apply_dict_inheritance(doc, anc_dict, &inh);
+    }
+
+    let has_own_t = resolve_pdf_string(doc, dict, b"T").is_some();
+    inh.parent_id = if has_own_t { None } else { terminal_parent };
+    (prefix, inh)
 }
 
 fn finalize_checkbox_groups(doc: &Document, fields: &mut [PdfFormField]) {
@@ -453,11 +536,11 @@ fn finalize_checkbox_groups(doc: &Document, fields: &mut [PdfFormField]) {
                 }
             }
         }
-        if active_state == "Off" {
+        if active_state.eq_ignore_ascii_case("Off") {
             for &i in &indices {
                 if let Ok(wdict) = doc.get_dictionary(fields[i].object_id) {
                     if let Some(as_val) = resolve_pdf_string(doc, wdict, b"AS") {
-                        if as_val != "Off" && !as_val.is_empty() {
+                        if !as_val.eq_ignore_ascii_case("Off") && !as_val.is_empty() {
                             active_state = as_val;
                             break;
                         }
@@ -485,6 +568,37 @@ fn finalize_checkbox_groups(doc: &Document, fields: &mut [PdfFormField]) {
     }
 }
 
+/// Disambiguates radio button kids sharing identical `/AP /N` on-state names (ISO 32000-1 §12.7.4.2.3
+/// when `/Opt` is used across radio buttons with identical appearance keys like `/Yes`).
+fn finalize_radio_groups(fields: &mut [PdfFormField]) {
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, f) in fields.iter().enumerate() {
+        if f.field_type == FormFieldType::Radio {
+            groups.entry(f.name.clone()).or_default().push(idx);
+        }
+    }
+
+    for (_name, indices) in groups {
+        if indices.len() < 2 {
+            continue;
+        }
+        let distinct_states: HashSet<&str> = indices
+            .iter()
+            .filter_map(|&i| fields[i].on_state.as_deref())
+            .collect();
+        if distinct_states.len() < indices.len() {
+            for (kid_pos, &field_idx) in indices.iter().enumerate() {
+                let fallback = fields[field_idx]
+                    .option_label
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| kid_pos.to_string());
+                fields[field_idx].on_state = Some(fallback);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_field(
     doc: &Document,
@@ -494,11 +608,12 @@ fn walk_field(
     kid_index: usize,
     widget_to_page: &HashMap<ObjectId, usize>,
     page_oid_to_index: &HashMap<ObjectId, usize>,
+    visited_nodes: &mut HashSet<ObjectId>,
     seen_widgets: &mut HashSet<ObjectId>,
     out: &mut Vec<PdfFormField>,
     depth: usize,
 ) {
-    if depth > 14 {
+    if depth > 14 || !visited_nodes.insert(oid) {
         return;
     }
     let Ok(dict) = doc.get_dictionary(oid) else {
@@ -514,32 +629,54 @@ fn walk_field(
 
     let next_inh = apply_dict_inheritance(doc, dict, inherited);
 
-    // Recurse into /Kids if present
+    // Recurse into /Kids if present (supports both indirect references and inline kid dicts)
     if let Some(arr) = resolve_dict_array(doc, dict, b"Kids") {
         if !arr.is_empty() {
             for (child_idx, kid) in arr.iter().enumerate() {
-                if let Object::Reference(kid_oid) = kid {
-                    let kid_has_own_t = doc
-                        .get_dictionary(*kid_oid)
-                        .ok()
-                        .and_then(|kd| resolve_pdf_string(doc, kd, b"T"))
-                        .is_some();
-                    let mut child_inh = next_inh.clone();
-                    // Only treat `oid` as the terminal `/V`-owning parent if the kid is a widget
-                    // without its own `/T`. If the kid has its own `/T`, it is a separate sub-field.
-                    child_inh.parent_id = if kid_has_own_t { None } else { Some(oid) };
-                    walk_field(
-                        doc,
-                        *kid_oid,
-                        &full_name,
-                        &child_inh,
-                        child_idx,
-                        widget_to_page,
-                        page_oid_to_index,
-                        seen_widgets,
-                        out,
-                        depth + 1,
-                    );
+                match kid {
+                    Object::Reference(kid_oid) => {
+                        let kid_has_own_t = doc
+                            .get_dictionary(*kid_oid)
+                            .ok()
+                            .and_then(|kd| resolve_pdf_string(doc, kd, b"T"))
+                            .is_some();
+                        let mut child_inh = next_inh.clone();
+                        // Only treat `oid` as the terminal `/V`-owning parent if the kid is a widget
+                        // without its own `/T`. If the kid has its own `/T`, it is a separate sub-field.
+                        child_inh.parent_id = if kid_has_own_t { None } else { Some(oid) };
+                        walk_field(
+                            doc,
+                            *kid_oid,
+                            &full_name,
+                            &child_inh,
+                            child_idx,
+                            widget_to_page,
+                            page_oid_to_index,
+                            visited_nodes,
+                            seen_widgets,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                    Object::Dictionary(kid_dict) => {
+                        let kid_has_own_t = resolve_pdf_string(doc, kid_dict, b"T").is_some();
+                        let mut child_inh = next_inh.clone();
+                        child_inh.parent_id = if kid_has_own_t { None } else { Some(oid) };
+                        walk_inline_field(
+                            doc,
+                            kid_dict,
+                            &full_name,
+                            &child_inh,
+                            child_idx,
+                            widget_to_page,
+                            page_oid_to_index,
+                            visited_nodes,
+                            seen_widgets,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                    _ => {}
                 }
             }
             // Only emit this node itself if it is ALSO a widget with /Rect
@@ -552,6 +689,90 @@ fn walk_field(
     emit_widget_field(
         doc,
         oid,
+        dict,
+        prefix,
+        inherited,
+        kid_index,
+        None,
+        widget_to_page,
+        page_oid_to_index,
+        seen_widgets,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_inline_field(
+    doc: &Document,
+    dict: &Dictionary,
+    prefix: &str,
+    inherited: &InheritedAttrs,
+    kid_index: usize,
+    widget_to_page: &HashMap<ObjectId, usize>,
+    page_oid_to_index: &HashMap<ObjectId, usize>,
+    visited_nodes: &mut HashSet<ObjectId>,
+    seen_widgets: &mut HashSet<ObjectId>,
+    out: &mut Vec<PdfFormField>,
+    depth: usize,
+) {
+    if depth > 14 {
+        return;
+    }
+    let partial_name = resolve_pdf_string(doc, dict, b"T");
+    let full_name = match (&partial_name, prefix.is_empty()) {
+        (Some(t), true) => t.clone(),
+        (Some(t), false) => format!("{prefix}.{t}"),
+        (None, _) => prefix.to_string(),
+    };
+    let next_inh = apply_dict_inheritance(doc, dict, inherited);
+
+    if let Some(arr) = resolve_dict_array(doc, dict, b"Kids") {
+        if !arr.is_empty() {
+            for (child_idx, kid) in arr.iter().enumerate() {
+                match kid {
+                    Object::Reference(kid_oid) => {
+                        walk_field(
+                            doc,
+                            *kid_oid,
+                            &full_name,
+                            &next_inh,
+                            child_idx,
+                            widget_to_page,
+                            page_oid_to_index,
+                            visited_nodes,
+                            seen_widgets,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                    Object::Dictionary(kid_dict) => {
+                        walk_inline_field(
+                            doc,
+                            kid_dict,
+                            &full_name,
+                            &next_inh,
+                            child_idx,
+                            widget_to_page,
+                            page_oid_to_index,
+                            visited_nodes,
+                            seen_widgets,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if extract_rect(doc, dict).is_none() {
+                return;
+            }
+        }
+    }
+
+    let synthetic_oid = (0, (out.len() as u16).saturating_add(1));
+    emit_widget_field(
+        doc,
+        synthetic_oid,
         dict,
         prefix,
         inherited,
@@ -581,7 +802,7 @@ fn emit_widget_field(
     let Some(rect) = extract_rect(doc, dict) else {
         return;
     };
-    if !seen_widgets.insert(oid) {
+    if oid.0 != 0 && seen_widgets.contains(&oid) {
         return;
     }
 
@@ -642,8 +863,34 @@ fn emit_widget_field(
                 FormFieldType::Checkbox
             }
         }
-        _ => return,
+        _ => {
+            // Lenient fallback for non-compliant widgets that omit /FT:
+            // infer type from /Opt, /AP /N state map, or text attributes when /T is present.
+            if !full_name.is_empty() {
+                if !eff.opt.is_empty() {
+                    FormFieldType::Dropdown
+                } else if resolve_dict_dict(doc, dict, b"AP")
+                    .and_then(|ap| resolve_dict_dict(doc, ap, b"N"))
+                    .is_some()
+                {
+                    FormFieldType::Checkbox
+                } else if eff.da.is_some()
+                    || eff.max_len.is_some()
+                    || matches!(eff.v, Some(Object::String(_, _)))
+                {
+                    FormFieldType::Text
+                } else {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
     };
+
+    if oid.0 != 0 {
+        seen_widgets.insert(oid);
+    }
 
     let option_label = if matches!(field_type, FormFieldType::Checkbox | FormFieldType::Radio) {
         eff.opt.get(kid_index).map(|o| o.label.clone())
@@ -758,10 +1005,11 @@ fn extract_field_value(
             }
         }
         FormFieldType::Checkbox => {
-            let current = resolve_pdf_string(doc, widget_dict, b"AS")
-                .or_else(|| v_obj.and_then(pdf_object_to_string))
+            let current = v_obj
+                .and_then(pdf_object_to_string)
+                .or_else(|| resolve_pdf_string(doc, widget_dict, b"AS"))
                 .unwrap_or_else(|| "Off".into());
-            FormFieldValue::Bool(current != "Off" && !current.is_empty())
+            FormFieldValue::Bool(!current.eq_ignore_ascii_case("Off") && !current.is_empty())
         }
         FormFieldType::Radio => {
             let current = v_obj
@@ -829,20 +1077,20 @@ fn detect_on_state(
     if let Some(ap_dict) = resolve_dict_dict(doc, widget_dict, b"AP") {
         if let Some(n_dict) = resolve_dict_dict(doc, ap_dict, b"N") {
             for (k, _) in n_dict.iter() {
-                if k != b"Off" {
+                if !k.eq_ignore_ascii_case(b"Off") {
                     return String::from_utf8_lossy(k).into_owned();
                 }
             }
         }
     }
     if let Some(as_str) = resolve_pdf_string(doc, widget_dict, b"AS") {
-        if as_str != "Off" && !as_str.is_empty() {
+        if !as_str.eq_ignore_ascii_case("Off") && !as_str.is_empty() {
             return as_str;
         }
     }
     if field_type == FormFieldType::Checkbox {
         if let Some(v_str) = eff.v.as_ref().and_then(pdf_object_to_string) {
-            if v_str != "Off" && !v_str.is_empty() {
+            if !v_str.eq_ignore_ascii_case("Off") && !v_str.is_empty() {
                 return v_str;
             }
         }
@@ -1208,10 +1456,31 @@ pub fn export_pdf_with_mode(
     }
 }
 
-/// Applies AcroForm field updates as a spec-compliant PDF incremental update appended
-/// after the original `%%EOF`. Preserves all original bytes untouched, supports owner-encrypted
-/// PDFs with empty user password, and regenerates crisp `/AP /N` appearance streams so filled
-/// values render reliably across all PDF viewers.
+pub(crate) fn has_visible_acroform_fields(fields: &[PdfFormField]) -> bool {
+    fields
+        .iter()
+        .any(|f| f.field_type != FormFieldType::Signature && !f.hidden)
+}
+
+pub(crate) fn next_available_obj_num(doc: &Document) -> u32 {
+    let trailer_size = doc
+        .trailer
+        .get(b"Size")
+        .ok()
+        .and_then(|o| o.as_i64().ok())
+        .map(|s| s.max(0) as u32)
+        .unwrap_or(0);
+    let max_existing_id = doc
+        .max_id
+        .max(doc.objects.keys().map(|(id, _)| *id).max().unwrap_or(0))
+        .max(trailer_size.saturating_sub(1));
+    max_existing_id + 1
+}
+
+/// Applies AcroForm or Dynamic XFA field updates as a spec-compliant PDF incremental update
+/// appended after the original `%%EOF`. Preserves all original bytes untouched, supports
+/// owner-encrypted PDFs with empty user password, and regenerates crisp `/AP /N` appearance
+/// streams (for AcroForm) or updated `<xfa:datasets>` XML streams (for Dynamic XFA).
 pub fn apply_form_updates(
     raw_pdf: &[u8],
     updates: &[FormFieldUpdate],
@@ -1224,45 +1493,16 @@ pub fn apply_form_updates(
     let pages = extract_page_metrics(&doc);
     let fields = extract_form_fields(&doc, &pages);
 
-    let pdf_header_offset = find_pdf_header_offset(raw_pdf);
-    let prev_startxref = find_last_startxref(raw_pdf).ok_or(PdfError::MissingXref)?;
-    let prev_is_xref_stream = is_xref_stream_at(raw_pdf, pdf_header_offset + prev_startxref);
-
-    let root_ref = doc
-        .trailer
-        .get(b"Root")
-        .ok()
-        .and_then(|o| o.as_reference().ok())
-        .ok_or_else(|| PdfError::FormUpdate("missing /Root in PDF trailer".into()))?;
-    let info_ref = doc
-        .trailer
-        .get(b"Info")
-        .ok()
-        .and_then(|o| o.as_reference().ok());
-    let id_obj = doc.trailer.get(b"ID").ok().cloned();
-    let encrypt_ref = doc
-        .encryption_state
-        .as_ref()
-        .and_then(|st| st.encrypt_object_id());
+    if !has_visible_acroform_fields(&fields) && crate::xfa::has_xfa(&doc) {
+        return crate::xfa::apply_xfa_updates(raw_pdf, &doc, updates);
+    }
 
     let mut update_map: HashMap<&str, &FormFieldValue> = HashMap::new();
     for u in updates {
         update_map.insert(u.field_name.as_str(), &u.value);
     }
 
-    let trailer_size = doc
-        .trailer
-        .get(b"Size")
-        .ok()
-        .and_then(|o| o.as_i64().ok())
-        .map(|s| s.max(0) as u32)
-        .unwrap_or(0);
-    let max_existing_id = doc
-        .max_id
-        .max(doc.objects.keys().map(|(id, _)| *id).max().unwrap_or(0))
-        .max(trailer_size.saturating_sub(1));
-
-    let mut fonts = FontAllocator::new(max_existing_id + 1);
+    let mut fonts = FontAllocator::new(next_available_obj_num(&doc));
     let mut new_objects: BTreeMap<u32, (u16, Object)> = BTreeMap::new();
     let mut updated_parents: HashMap<ObjectId, Dictionary> = HashMap::new();
     let mut any_field_updated = false;
@@ -1271,7 +1511,10 @@ pub fn apply_form_updates(
         let Some(new_val) = update_map.get(field.name.as_str()) else {
             continue;
         };
-        if field.read_only || field.field_type == FormFieldType::Signature {
+        if field.read_only
+            || field.field_type == FormFieldType::Signature
+            || field.object_id.0 == 0
+        {
             continue;
         }
 
@@ -1534,7 +1777,7 @@ pub fn apply_form_updates(
                 // Mutually-exclusive checkbox group
                 any_field_updated = true;
                 let on_name = field.on_state.as_deref().unwrap_or("Yes");
-                let is_selected = selected == on_name && selected != "Off";
+                let is_selected = selected == on_name && !selected.eq_ignore_ascii_case("Off");
                 let state_name = if is_selected { on_name } else { "Off" };
                 let parent_state = if selected.is_empty() { "Off" } else { selected.as_str() };
 
@@ -1583,7 +1826,7 @@ pub fn apply_form_updates(
             (FormFieldType::Radio, FormFieldValue::Choice(selected)) => {
                 any_field_updated = true;
                 let on_name = field.on_state.as_deref().unwrap_or("Yes");
-                let is_selected = selected == on_name && selected != "Off";
+                let is_selected = selected == on_name && !selected.eq_ignore_ascii_case("Off");
                 let state_name = if is_selected { on_name } else { "Off" };
                 let parent_state = if selected.is_empty() { "Off" } else { selected.as_str() };
 
@@ -1655,15 +1898,55 @@ pub fn apply_form_updates(
                 }
             }
             Ok(Object::Dictionary(af_inline)) => {
-                let mut af_dict = af_inline.clone();
-                update_acroform_dict(&doc, &mut af_dict, &fonts);
-                let mut new_catalog = catalog.clone();
-                new_catalog.set("AcroForm", Object::Dictionary(af_dict));
-                new_objects.insert(root_ref.0, (root_ref.1, Object::Dictionary(new_catalog)));
+                if let Some(root_ref) = doc
+                    .trailer
+                    .get(b"Root")
+                    .ok()
+                    .and_then(|o| o.as_reference().ok())
+                {
+                    let mut af_dict = af_inline.clone();
+                    update_acroform_dict(&doc, &mut af_dict, &fonts);
+                    let mut new_catalog = catalog.clone();
+                    new_catalog.set("AcroForm", Object::Dictionary(af_dict));
+                    new_objects.insert(root_ref.0, (root_ref.1, Object::Dictionary(new_catalog)));
+                }
             }
             _ => {}
         }
     }
+
+    append_incremental_update(raw_pdf, &doc, new_objects, fonts.next_obj_num)
+}
+
+/// Appends `new_objects` to `raw_pdf` as a spec-compliant PDF incremental update,
+/// automatically re-encrypting objects if the original document was owner-encrypted
+/// and matching either classic xref tables or PDF 1.5+ cross-reference streams.
+pub(crate) fn append_incremental_update(
+    raw_pdf: &[u8],
+    doc: &Document,
+    mut new_objects: BTreeMap<u32, (u16, Object)>,
+    mut next_obj_num: u32,
+) -> Result<Vec<u8>, PdfError> {
+    let pdf_header_offset = find_pdf_header_offset(raw_pdf);
+    let prev_startxref = find_last_startxref(raw_pdf).ok_or(PdfError::MissingXref)?;
+    let prev_is_xref_stream = is_xref_stream_at(raw_pdf, pdf_header_offset + prev_startxref);
+
+    let root_ref = doc
+        .trailer
+        .get(b"Root")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .ok_or_else(|| PdfError::FormUpdate("missing /Root in PDF trailer".into()))?;
+    let info_ref = doc
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|o| o.as_reference().ok());
+    let id_obj = doc.trailer.get(b"ID").ok().cloned();
+    let encrypt_ref = doc
+        .encryption_state
+        .as_ref()
+        .and_then(|st| st.encrypt_object_id());
 
     // Encrypt newly emitted objects if original document was owner-encrypted
     if let Some(enc_state) = doc.encryption_state.as_ref() {
@@ -1692,8 +1975,6 @@ pub fn apply_form_updates(
         write_object(obj, &mut out);
         out.extend_from_slice(b"\nendobj\n");
     }
-
-    let mut next_obj_num = fonts.next_obj_num;
 
     if prev_is_xref_stream {
         // ISO 32000-1 Section 7.5.8.4: incremental update onto an XRef-stream PDF must emit an XRef stream
@@ -1827,12 +2108,20 @@ fn resolve_choice_selection(
 }
 
 /// Applies optional form updates and flattens all interactive AcroForm fields directly into
-/// each page's content stream, removing widget annotations and `/AcroForm` so the exported PDF
-/// is finalized and non-editable across all PDF viewers.
+/// each page's content stream (or renders Dynamic XFA forms into a standalone multi-page
+/// flattened PDF), removing widget annotations and `/AcroForm` so the exported PDF is finalized
+/// and non-editable across all PDF viewers.
 pub fn flatten_form_pdf(
     raw_pdf: &[u8],
     updates: &[FormFieldUpdate],
 ) -> Result<Vec<u8>, PdfError> {
+    let initial_doc = load_pdf_document(raw_pdf)?;
+    let initial_pages = extract_page_metrics(&initial_doc);
+    let initial_fields = extract_form_fields(&initial_doc, &initial_pages);
+    if !has_visible_acroform_fields(&initial_fields) && crate::xfa::has_xfa(&initial_doc) {
+        return crate::xfa::flatten_xfa_to_pdf(&initial_doc, updates);
+    }
+
     let working_bytes = if updates.is_empty() {
         raw_pdf.to_vec()
     } else {
@@ -2779,7 +3068,12 @@ fn aligned_x(alignment: TextFieldAlign, width: f32, pad_x: f32, text_width: f32)
     }
 }
 
-fn wrap_multiline_text(text: &str, max_width: f32, font_size: f32, is_mono: bool) -> Vec<String> {
+pub(crate) fn wrap_multiline_text(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    is_mono: bool,
+) -> Vec<String> {
     let mut lines = Vec::new();
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     for para in normalized.split('\n') {
@@ -2825,7 +3119,7 @@ fn wrap_multiline_text(text: &str, max_width: f32, font_size: f32, is_mono: bool
     lines
 }
 
-fn estimate_text_width(text: &str, font_size: f32, is_mono: bool) -> f32 {
+pub(crate) fn estimate_text_width(text: &str, font_size: f32, is_mono: bool) -> f32 {
     if is_mono {
         return (text.chars().count() as f32) * font_size * 0.60;
     }
@@ -2882,7 +3176,7 @@ fn circle_path(cx: f32, cy: f32, r: f32, k: f32) -> String {
 
 /// Encodes text into a PDF literal string for Type1 WinAnsiEncoding fonts,
 /// preserving Windows-1252 / Latin-1 accented & punctuation characters via octal escapes.
-fn encode_winansi_pdf_literal(s: &str) -> String {
+pub(crate) fn encode_winansi_pdf_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

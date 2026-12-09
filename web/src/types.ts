@@ -274,6 +274,54 @@ export interface PdfSignatureReport {
   certificateChain: CertificateInfo[];
 }
 
+export type XfaFormKind = 'dynamic' | 'hybrid';
+
+export type XfaItem =
+  | { kind: 'heading'; text: string; level: number }
+  | { kind: 'text'; text: string }
+  | { kind: 'fieldRef'; fieldId: string }
+  | { kind: 'divider' };
+
+export interface XfaSection {
+  id: string;
+  title: string;
+  items: XfaItem[];
+}
+
+export interface XfaField {
+  id: string;
+  name: string;
+  dataPath: string[];
+  label: string;
+  tooltip?: string | null;
+  sectionId: string;
+  sectionTitle: string;
+  fieldType: FormFieldType;
+  value: FormFieldValue;
+  readOnly: boolean;
+  required: boolean;
+  multiline: boolean;
+  password: boolean;
+  comb: boolean;
+  maxLen?: number | null;
+  editable: boolean;
+  multiSelect: boolean;
+  alignment: TextFieldAlign;
+  inputHint?: string | null;
+  onValue?: string | null;
+  offValue?: string | null;
+  choiceOptions: FormChoiceOption[];
+}
+
+export interface XfaFormDocument {
+  kind: XfaFormKind;
+  title?: string | null;
+  xfaVersion?: string | null;
+  hasDatasets: boolean;
+  sections: XfaSection[];
+  fields: XfaField[];
+}
+
 export interface PdfInspection {
   title?: string | null;
   author?: string | null;
@@ -283,6 +331,7 @@ export interface PdfInspection {
   pages: PdfPageMetrics[];
   outline: PdfOutlineItem[];
   formFields: PdfFormField[];
+  xfaForm?: XfaFormDocument | null;
   signatures: PdfSignatureReport[];
   hasSignatures: boolean;
   hasForms: boolean;

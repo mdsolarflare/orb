@@ -1,6 +1,6 @@
 import React from 'react';
 import type { Diagnostic, OpenedDocument } from '../types';
-import { groupLogicalFormFields } from '../utils/pdfForms';
+import { groupInspectionFormFields, isDynamicXfaInspection } from '../utils/pdfForms';
 
 interface OutlineSidebarProps {
   document: OpenedDocument;
@@ -15,15 +15,31 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
 }) => {
   const diagnostics: Diagnostic[] =
     doc.kind === 'pdf' ? doc.inspection.diagnostics : doc.ir.metadata.diagnostics;
+  const isDynamicXfa = doc.kind === 'pdf' && isDynamicXfaInspection(doc.inspection);
+  const xfaSections = isDynamicXfa ? (doc.inspection.xfaForm?.sections ?? []) : [];
 
   return (
     <aside className="orb-sidebar" aria-label="Document outline">
       <div className="orb-panel-header">
-        <span>Outline</span>
+        <span>{isDynamicXfa ? 'Sections' : 'Outline'}</span>
       </div>
       <div className="orb-panel-scroll">
         {doc.kind === 'pdf' ? (
-          doc.inspection.outline.length > 0 ? (
+          isDynamicXfa && xfaSections.length > 0 ? (
+            <ul className="orb-outline-list">
+              {xfaSections.map((sec) => (
+                <li key={sec.id}>
+                  <button
+                    type="button"
+                    className="orb-outline-btn"
+                    onClick={() => onJumpToBlock(sec.id)}
+                  >
+                    <span>{sec.title}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : doc.inspection.outline.length > 0 ? (
             <ul className="orb-outline-list">
               {doc.inspection.outline.map((item) => (
                 <li key={item.id}>
@@ -74,6 +90,16 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
               <dd>{doc.inspection.pdfVersion}</dd>
               <dt>Pages</dt>
               <dd>{doc.inspection.pageCount}</dd>
+              {doc.inspection.xfaForm && (
+                <>
+                  <dt>Form Engine</dt>
+                  <dd>
+                    {doc.inspection.xfaForm.kind === 'dynamic'
+                      ? 'Dynamic XFA'
+                      : 'Hybrid XFA + AcroForm'}
+                  </dd>
+                </>
+              )}
               {doc.inspection.author && (
                 <>
                   <dt>Author</dt>
@@ -83,7 +109,7 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
               <dt>Signatures</dt>
               <dd>{doc.inspection.signatures.length}</dd>
               <dt>Form Fields</dt>
-              <dd>{groupLogicalFormFields(doc.inspection.formFields).length}</dd>
+              <dd>{groupInspectionFormFields(doc.inspection).length}</dd>
             </>
           ) : (
             <>

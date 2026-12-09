@@ -9,6 +9,7 @@ orb-ir.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 lopdf.workspace = true
+quick-xml.workspace = true
 
 cms.workspace = true
 x509-cert.workspace = true

@@ -555,6 +555,209 @@ fn bytes_to_hex_upper(bytes: &[u8]) -> String {
     s
 }
 
+/// Generates a deterministic Dynamic XFA PDF (packet-array `/XFA` with placeholder page,
+/// `<template>`, and `<xfa:datasets>`) for testing and built-in sample verification.
+pub fn generate_dynamic_xfa_form_pdf() -> Vec<u8> {
+    use lopdf::{Dictionary, Document, Object, Stream};
+
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let mut font = Dictionary::new();
+    font.set("Type", Object::Name(b"Font".to_vec()));
+    font.set("Subtype", Object::Name(b"Type1".to_vec()));
+    font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+    font.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+    let font_id = doc.add_object(Object::Dictionary(font));
+
+    let mut font_res = Dictionary::new();
+    font_res.set("F1", Object::Reference(font_id));
+    let mut res = Dictionary::new();
+    res.set("Font", Object::Dictionary(font_res));
+    let res_id = doc.add_object(Object::Dictionary(res));
+
+    // Standard Adobe Dynamic XFA placeholder page (what non-XFA viewers see)
+    let placeholder_ops = b"BT /F1 14 Tf 54 700 Td (Please wait...) Tj 0 -22 Td /F1 10 Tf (If this message is not eventually replaced by the proper contents of the document, your PDF viewer may not be able to display this type of document.) Tj ET\n".to_vec();
+    let mut cdict = Dictionary::new();
+    cdict.set("Length", Object::Integer(placeholder_ops.len() as i64));
+    let content_id = doc.add_object(Object::Stream(Stream::new(cdict, placeholder_ops)));
+
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]),
+    );
+    page.set("Resources", Object::Reference(res_id));
+    page.set("Contents", Object::Reference(content_id));
+    let page_id = doc.add_object(Object::Dictionary(page));
+
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Count", Object::Integer(1));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let preamble = b"<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">".to_vec();
+    let template_xml = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+  <subform name="ApplicationForm" layout="tb">
+    <desc>
+      <text name="title">Orb Travel Reimbursement Request (Dynamic XFA)</text>
+    </desc>
+    <subform name="EmployeeInfo" layout="tb">
+      <draw name="IntroNote">
+        <value><text>Complete all required fields below. Save Editable PDF to preserve XFA XML datasets, or Export Flattened PDF for universal viewing.</text></value>
+      </draw>
+      <field name="FullName">
+        <caption><value><text>Employee Full Name</text></value></caption>
+        <assist><toolTip>Enter your legal full name</toolTip></assist>
+        <validate nullTest="error"/>
+        <ui><textEdit/></ui>
+      </field>
+      <field name="EmployeeId">
+        <caption><value><text>Employee ID</text></value></caption>
+        <ui><textEdit><comb numberOfCells="6"/></textEdit></ui>
+        <value><text maxChars="6"/></value>
+      </field>
+      <field name="TripDate">
+        <caption><value><text>Departure Date</text></value></caption>
+        <ui><dateTimeEdit/></ui>
+      </field>
+      <field name="Department">
+        <caption><value><text>Department</text></value></caption>
+        <ui><choiceList open="userControl"/></ui>
+        <items>
+          <text>Engineering</text>
+          <text>Operations</text>
+          <text>Research</text>
+        </items>
+        <items save="1">
+          <text>ENG</text>
+          <text>OPS</text>
+          <text>RES</text>
+        </items>
+      </field>
+    </subform>
+    <subform name="ExpenseDetails" layout="tb">
+      <exclGroup name="TravelClass">
+        <caption><value><text>Approval Tier</text></value></caption>
+        <validate nullTest="error"/>
+        <field name="StandardOpt">
+          <caption><value><text>Standard Domestic</text></value></caption>
+          <ui><checkButton shape="round"/></ui>
+          <items><text>STD</text></items>
+        </field>
+        <field name="IntlOpt">
+          <caption><value><text>International</text></value></caption>
+          <ui><checkButton shape="round"/></ui>
+          <items><text>INTL</text></items>
+        </field>
+      </exclGroup>
+      <field name="ExpenseCategories">
+        <caption><value><text>Expense Categories</text></value></caption>
+        <ui><choiceList open="multiSelect"/></ui>
+        <items>
+          <text>Airfare</text>
+          <text>Lodging</text>
+          <text>Meals</text>
+          <text>Ground Transport</text>
+        </items>
+        <items save="1">
+          <text>AIR</text>
+          <text>HOTEL</text>
+          <text>MEALS</text>
+          <text>GROUND</text>
+        </items>
+      </field>
+      <field name="ReceiptsAttached">
+        <caption><value><text>I confirm itemized receipts are attached</text></value></caption>
+        <ui><checkButton/></ui>
+        <items>
+          <text>Yes</text>
+          <text>No</text>
+        </items>
+      </field>
+      <field name="Justification">
+        <caption><value><text>Business Purpose &amp; Notes</text></value></caption>
+        <ui><textEdit multiLine="1"/></ui>
+      </field>
+    </subform>
+  </subform>
+</template>"#
+        .as_bytes()
+        .to_vec();
+
+    let datasets_xml = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+  <xfa:data>
+    <ApplicationForm>
+      <EmployeeInfo>
+        <FullName>Grace Hopper</FullName>
+        <EmployeeId>409218</EmployeeId>
+        <TripDate>2026-05-14</TripDate>
+        <Department>ENG</Department>
+      </EmployeeInfo>
+      <ExpenseDetails>
+        <TravelClass>STD</TravelClass>
+        <ExpenseCategories>
+          <value>AIR</value>
+          <value>HOTEL</value>
+        </ExpenseCategories>
+        <ReceiptsAttached>Yes</ReceiptsAttached>
+        <Justification>Annual systems architecture summit attendance.</Justification>
+      </ExpenseDetails>
+    </ApplicationForm>
+  </xfa:data>
+</xfa:datasets>"#
+        .as_bytes()
+        .to_vec();
+    let postamble = b"</xdp:xdp>".to_vec();
+
+    let add_xml_stream = |doc: &mut Document, bytes: Vec<u8>| {
+        let mut d = Dictionary::new();
+        d.set("Length", Object::Integer(bytes.len() as i64));
+        doc.add_object(Object::Stream(Stream::new(d, bytes)))
+    };
+
+    let pre_id = add_xml_stream(&mut doc, preamble);
+    let tmpl_id = add_xml_stream(&mut doc, template_xml);
+    let ds_id = add_xml_stream(&mut doc, datasets_xml);
+    let post_id = add_xml_stream(&mut doc, postamble);
+
+    let mut acroform = Dictionary::new();
+    acroform.set("Fields", Object::Array(vec![]));
+    acroform.set(
+        "XFA",
+        Object::Array(vec![
+            Object::String(b"preamble".to_vec(), lopdf::StringFormat::Literal),
+            Object::Reference(pre_id),
+            Object::String(b"template".to_vec(), lopdf::StringFormat::Literal),
+            Object::Reference(tmpl_id),
+            Object::String(b"datasets".to_vec(), lopdf::StringFormat::Literal),
+            Object::Reference(ds_id),
+            Object::String(b"postamble".to_vec(), lopdf::StringFormat::Literal),
+            Object::Reference(post_id),
+        ]),
+    );
+    let af_id = doc.add_object(Object::Dictionary(acroform));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    catalog.set("AcroForm", Object::Reference(af_id));
+    let catalog_id = doc.add_object(Object::Dictionary(catalog));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save dynamic XFA fixture");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

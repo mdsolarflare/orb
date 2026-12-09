@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use lopdf::encryption::crypt_filters::{Aes128CryptFilter, CryptFilter};
-use lopdf::{Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream};
+use lopdf::{
+    Dictionary, Document, EncryptionState, EncryptionVersion, Object, Permissions, Stream,
+    StringFormat,
+};
 use orb_pdf::{
     FormChoiceOption, FormFieldType, FormFieldUpdate, FormFieldValue, PdfError, PdfExportMode,
     TextFieldAlign, WebTrustProvider, apply_form_updates, export_pdf_with_mode, flatten_form_pdf,
@@ -1157,3 +1160,872 @@ fn flatten_form_pdf_bakes_edited_and_unedited_fields_and_preserves_links() {
     assert!(last_str.starts_with("Q\n"));
     assert!(last_str.contains("/OrbFlat0 Do"));
 }
+
+#[test]
+fn acroform_parsing_handles_upward_parent_inline_dicts_inferred_ft_v_checkbox_and_radio_opt() {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]),
+    );
+    let page_id = doc.add_object(Object::Dictionary(page));
+
+    // 1. Child widget referenced DIRECTLY in /AcroForm /Fields (parent omitted from /Fields!)
+    let parent_id = doc.new_object_id();
+    let child_widget_id = doc.new_object_id();
+    let mut parent_dict = Dictionary::new();
+    parent_dict.set("T", Object::String(b"ParentGroup".to_vec(), StringFormat::Literal));
+    parent_dict.set("FT", Object::Name(b"Tx".to_vec()));
+    parent_dict.set(
+        "V",
+        Object::String(b"Inherited Value".to_vec(), StringFormat::Literal),
+    );
+    parent_dict.set("TU", Object::String(b"Inherited Tooltip".to_vec(), StringFormat::Literal));
+    parent_dict.set("Kids", Object::Array(vec![Object::Reference(child_widget_id)]));
+    doc.objects
+        .insert(parent_id, Object::Dictionary(parent_dict));
+
+    let mut child_widget = Dictionary::new();
+    child_widget.set("Type", Object::Name(b"Annot".to_vec()));
+    child_widget.set("Subtype", Object::Name(b"Widget".to_vec()));
+    child_widget.set("Parent", Object::Reference(parent_id));
+    child_widget.set("P", Object::Reference(page_id));
+    child_widget.set(
+        "Rect",
+        Object::Array(vec![
+            Object::Integer(50),
+            Object::Integer(700),
+            Object::Integer(250),
+            Object::Integer(722),
+        ]),
+    );
+    doc.objects
+        .insert(child_widget_id, Object::Dictionary(child_widget));
+
+    // 2. Inline grouping node in /AcroForm /Fields pointing to indirect child widget
+    let mut inline_child = Dictionary::new();
+    inline_child.set("Type", Object::Name(b"Annot".to_vec()));
+    inline_child.set("Subtype", Object::Name(b"Widget".to_vec()));
+    inline_child.set("T", Object::String(b"City".to_vec(), StringFormat::Literal));
+    inline_child.set("V", Object::String(b"Boston".to_vec(), StringFormat::Literal));
+    inline_child.set("P", Object::Reference(page_id));
+    inline_child.set(
+        "Rect",
+        Object::Array(vec![
+            Object::Integer(50),
+            Object::Integer(660),
+            Object::Integer(250),
+            Object::Integer(682),
+        ]),
+    );
+    let inline_child_id = doc.add_object(Object::Dictionary(inline_child));
+
+    let mut inline_group = Dictionary::new();
+    inline_group.set("T", Object::String(b"Address".to_vec(), StringFormat::Literal));
+    inline_group.set("FT", Object::Name(b"Tx".to_vec()));
+    inline_group.set("Kids", Object::Array(vec![Object::Reference(inline_child_id)]));
+
+    // 3. Widget missing /FT entirely, inferred from /Opt (Dropdown) and /DA (Text)
+    let mut inferred_dropdown = Dictionary::new();
+    inferred_dropdown.set("Type", Object::Name(b"Annot".to_vec()));
+    inferred_dropdown.set("Subtype", Object::Name(b"Widget".to_vec()));
+    inferred_dropdown.set("T", Object::String(b"InferredSelect".to_vec(), StringFormat::Literal));
+    inferred_dropdown.set(
+        "Opt",
+        Object::Array(vec![
+            Object::String(b"Low".to_vec(), StringFormat::Literal),
+            Object::String(b"High".to_vec(), StringFormat::Literal),
+        ]),
+    );
+    inferred_dropdown.set("V", Object::String(b"High".to_vec(), StringFormat::Literal));
+    inferred_dropdown.set("P", Object::Reference(page_id));
+    inferred_dropdown.set(
+        "Rect",
+        Object::Array(vec![
+            Object::Integer(50),
+            Object::Integer(620),
+            Object::Integer(250),
+            Object::Integer(642),
+        ]),
+    );
+    let inferred_dropdown_id = doc.add_object(Object::Dictionary(inferred_dropdown));
+
+    // 4. Backend-prefilled checkbox with /V /Yes while stale /AS is /Off
+    let mut stale_as_cb = Dictionary::new();
+    stale_as_cb.set("Type", Object::Name(b"Annot".to_vec()));
+    stale_as_cb.set("Subtype", Object::Name(b"Widget".to_vec()));
+    stale_as_cb.set("FT", Object::Name(b"Btn".to_vec()));
+    stale_as_cb.set("T", Object::String(b"BackendChecked".to_vec(), StringFormat::Literal));
+    stale_as_cb.set("V", Object::Name(b"Yes".to_vec()));
+    stale_as_cb.set("AS", Object::Name(b"Off".to_vec()));
+    stale_as_cb.set("P", Object::Reference(page_id));
+    stale_as_cb.set(
+        "Rect",
+        Object::Array(vec![
+            Object::Integer(50),
+            Object::Integer(580),
+            Object::Integer(66),
+            Object::Integer(596),
+        ]),
+    );
+    let stale_as_cb_id = doc.add_object(Object::Dictionary(stale_as_cb));
+
+    // 5. Radio group where both kids share /AP /N /Yes and disambiguate via parent /Opt
+    let radio_parent_id = doc.new_object_id();
+    let radio_k1_id = doc.new_object_id();
+    let radio_k2_id = doc.new_object_id();
+
+    let mut dummy_ap_stream_dict = Dictionary::new();
+    dummy_ap_stream_dict.set("Type", Object::Name(b"XObject".to_vec()));
+    dummy_ap_stream_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+    dummy_ap_stream_dict.set(
+        "BBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(14),
+            Object::Integer(14),
+        ]),
+    );
+    let dummy_ap_bytes = b"0 0 14 14 re S\n".to_vec();
+    dummy_ap_stream_dict.set("Length", Object::Integer(dummy_ap_bytes.len() as i64));
+    let shared_on_ap_id = doc.add_object(Object::Stream(Stream::new(
+        dummy_ap_stream_dict,
+        dummy_ap_bytes,
+    )));
+
+    let make_radio_kid = |x: i64, selected: bool| {
+        let mut n = Dictionary::new();
+        n.set("Yes", Object::Reference(shared_on_ap_id));
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Dictionary(n));
+        let mut kid = Dictionary::new();
+        kid.set("Type", Object::Name(b"Annot".to_vec()));
+        kid.set("Subtype", Object::Name(b"Widget".to_vec()));
+        kid.set("Parent", Object::Reference(radio_parent_id));
+        kid.set("P", Object::Reference(page_id));
+        kid.set(
+            "AS",
+            Object::Name(if selected { b"Yes".to_vec() } else { b"Off".to_vec() }),
+        );
+        kid.set("AP", Object::Dictionary(ap));
+        kid.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(x),
+                Object::Integer(540),
+                Object::Integer(x + 14),
+                Object::Integer(554),
+            ]),
+        );
+        kid
+    };
+
+    doc.objects
+        .insert(radio_k1_id, Object::Dictionary(make_radio_kid(50, false)));
+    doc.objects
+        .insert(radio_k2_id, Object::Dictionary(make_radio_kid(90, true)));
+
+    let mut radio_parent = Dictionary::new();
+    radio_parent.set("FT", Object::Name(b"Btn".to_vec()));
+    radio_parent.set("Ff", Object::Integer(1 << 15)); // Radio flag
+    radio_parent.set("T", Object::String(b"DuplicateApRadio".to_vec(), StringFormat::Literal));
+    radio_parent.set(
+        "Opt",
+        Object::Array(vec![
+            Object::String(b"OptA".to_vec(), StringFormat::Literal),
+            Object::String(b"OptB".to_vec(), StringFormat::Literal),
+        ]),
+    );
+    radio_parent.set("V", Object::Name(b"OptB".to_vec()));
+    radio_parent.set(
+        "Kids",
+        Object::Array(vec![
+            Object::Reference(radio_k1_id),
+            Object::Reference(radio_k2_id),
+        ]),
+    );
+    doc.objects
+        .insert(radio_parent_id, Object::Dictionary(radio_parent));
+
+    // Attach annots to page
+    if let Ok(p) = doc.get_dictionary_mut(page_id) {
+        p.set(
+            "Annots",
+            Object::Array(vec![
+                Object::Reference(child_widget_id),
+                Object::Reference(inline_child_id),
+                Object::Reference(inferred_dropdown_id),
+                Object::Reference(stale_as_cb_id),
+                Object::Reference(radio_k1_id),
+                Object::Reference(radio_k2_id),
+            ]),
+        );
+    }
+
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Count", Object::Integer(1));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let mut af = Dictionary::new();
+    af.set(
+        "Fields",
+        Object::Array(vec![
+            Object::Reference(child_widget_id), // directly references child, NOT parent!
+            Object::Dictionary(inline_group),   // inline parent dict in /Fields!
+            Object::Reference(inferred_dropdown_id),
+            Object::Reference(stale_as_cb_id),
+            Object::Reference(radio_parent_id),
+        ]),
+    );
+    let af_id = doc.add_object(Object::Dictionary(af));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    catalog.set("AcroForm", Object::Reference(af_id));
+    let catalog_id = doc.add_object(Object::Dictionary(catalog));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let mut raw = Vec::new();
+    doc.save_to(&mut raw).unwrap();
+
+    let trust = WebTrustProvider::default();
+    let insp = inspect_pdf(&raw, Some("quirky-acroform.pdf"), &trust).expect("inspect failed");
+    assert!(insp.has_forms);
+
+    // 1. Upward /Parent inheritance resolved name, FT, value, tooltip, and parent_object_id!
+    let inherited = insp
+        .form_fields
+        .iter()
+        .find(|f| f.name == "ParentGroup")
+        .expect("upward /Parent field should be discovered");
+    assert_eq!(inherited.field_type, FormFieldType::Text);
+    assert_eq!(inherited.value, FormFieldValue::Text("Inherited Value".into()));
+    assert_eq!(inherited.tooltip.as_deref(), Some("Inherited Tooltip"));
+    assert_eq!(inherited.parent_object_id, Some(parent_id));
+
+    // 2. Inline dict parent in /Fields resolved hierarchical name Address.City!
+    let city = insp
+        .form_fields
+        .iter()
+        .find(|f| f.name == "Address.City")
+        .expect("inline parent child should be discovered");
+    assert_eq!(city.field_type, FormFieldType::Text);
+    assert_eq!(city.value, FormFieldValue::Text("Boston".into()));
+
+    // 3. Missing /FT inferred as Dropdown from /Opt!
+    let inferred = insp
+        .form_fields
+        .iter()
+        .find(|f| f.name == "InferredSelect")
+        .expect("inferred dropdown should be discovered");
+    assert_eq!(inferred.field_type, FormFieldType::Dropdown);
+    assert_eq!(inferred.value, FormFieldValue::Choice("High".into()));
+
+    // 4. Backend-prefilled checkbox read /V /Yes despite stale /AS /Off!
+    let cb = insp
+        .form_fields
+        .iter()
+        .find(|f| f.name == "BackendChecked")
+        .expect("checkbox should be discovered");
+    assert_eq!(cb.value, FormFieldValue::Bool(true));
+
+    // 5. Duplicate /AP /N radio kids disambiguated via /Opt into OptA and OptB!
+    let radio_kids: Vec<_> = insp
+        .form_fields
+        .iter()
+        .filter(|f| f.name == "DuplicateApRadio")
+        .collect();
+    assert_eq!(radio_kids.len(), 2);
+    let states: Vec<_> = radio_kids
+        .iter()
+        .filter_map(|f| f.on_state.as_deref())
+        .collect();
+    assert_eq!(states, vec!["OptA", "OptB"]);
+
+    // Verify updating upward-parent field and disambiguated radio round-trips cleanly!
+    let updated = apply_form_updates(
+        &raw,
+        &[
+            FormFieldUpdate {
+                field_name: "ParentGroup".into(),
+                value: FormFieldValue::Text("Updated Parent".into()),
+            },
+            FormFieldUpdate {
+                field_name: "DuplicateApRadio".into(),
+                value: FormFieldValue::Choice("OptA".into()),
+            },
+        ],
+    )
+    .expect("update quirky acroform");
+    let reloaded = inspect_pdf(&updated, Some("quirky.filled.pdf"), &trust).unwrap();
+    assert_eq!(
+        reloaded
+            .form_fields
+            .iter()
+            .find(|f| f.name == "ParentGroup")
+            .unwrap()
+            .value,
+        FormFieldValue::Text("Updated Parent".into())
+    );
+    assert_eq!(
+        reloaded
+            .form_fields
+            .iter()
+            .find(|f| f.name == "DuplicateApRadio")
+            .unwrap()
+            .value,
+        FormFieldValue::Choice("OptA".into())
+    );
+}
+
+#[test]
+fn dynamic_xfa_array_packets_parse_update_incrementally_and_flatten_to_standard_pdf() {
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]),
+    );
+    let page_id = doc.add_object(Object::Dictionary(page));
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Count", Object::Integer(1));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let template_xml = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+  <subform name="RootForm">
+    <desc><text name="title">Grant Application Form</text></desc>
+    <subform layout="tb">
+      <subform name="VisualWrapper">
+        <bind match="none"/>
+        <draw name="Banner">
+          <font size="14pt" weight="bold"/>
+          <value><text>Applicant Details</text></value>
+        </draw>
+        <draw name="Instructions">
+          <value><exData contentType="text/html"><body><p>Fill out <b>all</b> fields carefully.</p></body></exData></value>
+        </draw>
+        <draw name="Rule"><value><line/></value></draw>
+      </subform>
+    </subform>
+    <subform name="Applicant">
+      <field name="FullName">
+        <caption><value><text>Full Name:</text></value></caption>
+        <validate nullTest="error"/>
+        <ui><textEdit/></ui>
+      </field>
+      <field name="GrantCode">
+        <caption><value><text>Grant Code</text></value></caption>
+        <bind match="dataRef" ref="$record.Meta.Code"/>
+        <ui><textEdit><comb numberOfCells="6"/></textEdit></ui>
+      </field>
+      <field name="HiddenSecret" presence="hidden">
+        <ui><textEdit/></ui>
+      </field>
+      <field name="SubmitBtn">
+        <ui><button/></ui>
+      </field>
+      <field name="Country">
+        <caption><value><text>Country</text></value></caption>
+        <ui><choiceList open="userControl"/></ui>
+        <items><text>United States</text><text>Canada</text></items>
+        <items save="1"><text>US</text><text>CA</text></items>
+      </field>
+      <field name="Topics">
+        <caption><value><text>Research Topics</text></value></caption>
+        <ui><choiceList open="multiSelect"/></ui>
+        <items><text>Physics</text><text>Biology</text><text>Computing</text></items>
+        <items save="1"><text>PHY</text><text>BIO</text><text>CS</text></items>
+      </field>
+      <field name="Agree">
+        <caption><value><text>Agree to terms</text></value></caption>
+        <ui><checkButton/></ui>
+        <items><text>YES</text><text>NO</text></items>
+      </field>
+      <exclGroup name="FundingTrack">
+        <caption><value><text>Funding Track</text></value></caption>
+        <field name="SeedOpt">
+          <caption><value><text>Seed Grant</text></value></caption>
+          <ui><checkButton shape="round"/></ui>
+          <items><text>SEED</text></items>
+        </field>
+        <field name="FullOpt">
+          <caption><value><text>Full Grant</text></value></caption>
+          <ui><checkButton shape="round"/></ui>
+          <items><text>FULL</text></items>
+        </field>
+      </exclGroup>
+    </subform>
+    <subform name="LineItems">
+      <subform name="Row">
+        <occur min="1" max="-1"/>
+        <field name="ItemDesc">
+          <caption><value><text>Description</text></value></caption>
+          <ui><textEdit/></ui>
+        </field>
+        <field name="Amount">
+          <caption><value><text>Amount</text></value></caption>
+          <ui><numericEdit/></ui>
+        </field>
+      </subform>
+    </subform>
+  </subform>
+</template>"#;
+
+    let datasets_xml = r#"<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+  <xfa:data>
+    <RootForm>
+      <Applicant>
+        <FullName>Marie Curie</FullName>
+        <Country>US</Country>
+        <Topics><value>PHY</value></Topics>
+        <Agree>NO</Agree>
+        <FundingTrack>SEED</FundingTrack>
+      </Applicant>
+      <LineItems>
+        <Row><ItemDesc>Spectrometer</ItemDesc><Amount>1200</Amount></Row>
+        <Row><ItemDesc>Lab Glassware</ItemDesc><Amount>350</Amount></Row>
+      </LineItems>
+    </RootForm>
+    <Meta>
+      <Code>AB1234</Code>
+      <Untouched>KeepMe</Untouched>
+    </Meta>
+  </xfa:data>
+</xfa:datasets>"#;
+
+    let add_stream = |doc: &mut Document, s: &str| {
+        let bytes = s.as_bytes().to_vec();
+        let mut d = Dictionary::new();
+        d.set("Length", Object::Integer(bytes.len() as i64));
+        doc.add_object(Object::Stream(Stream::new(d, bytes)))
+    };
+
+    let pre_id = add_stream(&mut doc, "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">");
+    let tmpl_id = add_stream(&mut doc, template_xml);
+    let ds_id = add_stream(&mut doc, datasets_xml);
+    let post_id = add_stream(&mut doc, "</xdp:xdp>");
+
+    let mut af = Dictionary::new();
+    af.set("Fields", Object::Array(vec![]));
+    af.set(
+        "XFA",
+        Object::Array(vec![
+            Object::String(b"preamble".to_vec(), StringFormat::Literal),
+            Object::Reference(pre_id),
+            Object::String(b"template".to_vec(), StringFormat::Literal),
+            Object::Reference(tmpl_id),
+            Object::String(b"datasets".to_vec(), StringFormat::Literal),
+            Object::Reference(ds_id),
+            Object::String(b"postamble".to_vec(), StringFormat::Literal),
+            Object::Reference(post_id),
+        ]),
+    );
+    let af_id = doc.add_object(Object::Dictionary(af));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    catalog.set("AcroForm", Object::Reference(af_id));
+    let catalog_id = doc.add_object(Object::Dictionary(catalog));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+
+    let mut raw = Vec::new();
+    doc.save_to(&mut raw).unwrap();
+
+    let trust = WebTrustProvider::default();
+    let insp = inspect_pdf(&raw, Some("grant-xfa.pdf"), &trust).expect("inspect xfa");
+    assert!(insp.has_forms);
+    assert!(insp.form_fields.is_empty());
+    assert!(insp.diagnostics.iter().any(|d| d.code == "PDF_XFA_DYNAMIC"));
+    assert_eq!(insp.title.as_deref(), Some("Grant Application Form"));
+
+    let xfa = insp.xfa_form.as_ref().expect("xfa_form parsed");
+    assert_eq!(xfa.kind, orb_pdf::XfaFormKind::Dynamic);
+    assert_eq!(xfa.xfa_version.as_deref(), Some("3.3"));
+    assert!(xfa.has_datasets);
+
+    // Hidden fields and pushbuttons must be excluded
+    assert!(!xfa.fields.iter().any(|f| f.name.contains("HiddenSecret")));
+    assert!(!xfa.fields.iter().any(|f| f.name.contains("SubmitBtn")));
+
+    // Check parsed values including explicit dataRef bind, repeating rows, dual <items>, radio exclGroup
+    let find = |name: &str| xfa.fields.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("missing XFA field {name}"));
+    assert_eq!(
+        find("RootForm.Applicant.FullName").value,
+        FormFieldValue::Text("Marie Curie".into())
+    );
+    assert_eq!(find("RootForm.Applicant.FullName").label, "Full Name");
+    assert!(find("RootForm.Applicant.FullName").required);
+    assert_eq!(
+        find("Meta.Code").value,
+        FormFieldValue::Text("AB1234".into())
+    );
+    assert!(find("Meta.Code").comb);
+    assert_eq!(find("Meta.Code").max_len, Some(6));
+    assert_eq!(
+        find("RootForm.Applicant.Country").value,
+        FormFieldValue::Choice("US".into())
+    );
+    assert_eq!(find("RootForm.Applicant.Country").choice_options.len(), 2);
+    assert_eq!(
+        find("RootForm.Applicant.Country").choice_options[1].label,
+        "Canada"
+    );
+    assert_eq!(
+        find("RootForm.Applicant.Country").choice_options[1].export_value,
+        "CA"
+    );
+    assert_eq!(
+        find("RootForm.Applicant.Topics").value,
+        FormFieldValue::MultiChoice(vec!["PHY".into()])
+    );
+    assert_eq!(
+        find("RootForm.Applicant.Agree").value,
+        FormFieldValue::Bool(false)
+    );
+    assert_eq!(
+        find("RootForm.Applicant.FundingTrack").value,
+        FormFieldValue::Choice("SEED".into())
+    );
+    // Repeating subform Row[0] and Row[1]
+    assert_eq!(
+        find("RootForm.LineItems.Row[0].ItemDesc").value,
+        FormFieldValue::Text("Spectrometer".into())
+    );
+    assert_eq!(
+        find("RootForm.LineItems.Row[1].ItemDesc").value,
+        FormFieldValue::Text("Lab Glassware".into())
+    );
+    assert_eq!(
+        find("RootForm.LineItems.Row[1].Amount").value,
+        FormFieldValue::Text("350".into())
+    );
+
+    // Apply edits and verify incremental update round-trip
+    let updates = vec![
+        FormFieldUpdate {
+            field_name: "RootForm.Applicant.FullName".into(),
+            value: FormFieldValue::Text("Rosalind Franklin".into()),
+        },
+        FormFieldUpdate {
+            field_name: "Meta.Code".into(),
+            value: FormFieldValue::Text("XY9999".into()),
+        },
+        FormFieldUpdate {
+            field_name: "RootForm.Applicant.Country".into(),
+            value: FormFieldValue::Choice("CA".into()),
+        },
+        FormFieldUpdate {
+            field_name: "RootForm.Applicant.Topics".into(),
+            value: FormFieldValue::MultiChoice(vec!["BIO".into(), "CS".into()]),
+        },
+        FormFieldUpdate {
+            field_name: "RootForm.Applicant.Agree".into(),
+            value: FormFieldValue::Bool(true),
+        },
+        FormFieldUpdate {
+            field_name: "RootForm.Applicant.FundingTrack".into(),
+            value: FormFieldValue::Choice("FULL".into()),
+        },
+        FormFieldUpdate {
+            field_name: "RootForm.LineItems.Row[1].Amount".into(),
+            value: FormFieldValue::Text("475.50".into()),
+        },
+    ];
+
+    let updated = apply_form_updates(&raw, &updates).expect("xfa incremental update failed");
+    assert!(
+        updated.starts_with(&raw),
+        "XFA editable export must be an incremental update preserving original bytes"
+    );
+
+    let reloaded = inspect_pdf(&updated, Some("grant.filled.pdf"), &trust).expect("re-inspect xfa");
+    let xfa2 = reloaded.xfa_form.as_ref().expect("reloaded xfa");
+    let find2 = |name: &str| xfa2.fields.iter().find(|f| f.name == name).unwrap();
+    assert_eq!(
+        find2("RootForm.Applicant.FullName").value,
+        FormFieldValue::Text("Rosalind Franklin".into())
+    );
+    assert_eq!(find2("Meta.Code").value, FormFieldValue::Text("XY9999".into()));
+    assert_eq!(
+        find2("RootForm.Applicant.Country").value,
+        FormFieldValue::Choice("CA".into())
+    );
+    assert_eq!(
+        find2("RootForm.Applicant.Topics").value,
+        FormFieldValue::MultiChoice(vec!["BIO".into(), "CS".into()])
+    );
+    assert_eq!(
+        find2("RootForm.Applicant.Agree").value,
+        FormFieldValue::Bool(true)
+    );
+    assert_eq!(
+        find2("RootForm.Applicant.FundingTrack").value,
+        FormFieldValue::Choice("FULL".into())
+    );
+    assert_eq!(
+        find2("RootForm.LineItems.Row[1].Amount").value,
+        FormFieldValue::Text("475.50".into())
+    );
+    // Verify untouched XML node <Untouched>KeepMe</Untouched> was preserved in datasets
+    let updated_str = String::from_utf8_lossy(&updated);
+    assert!(
+        updated_str.contains("<Untouched>KeepMe</Untouched>"),
+        "untouched datasets XML elements must be preserved"
+    );
+
+    // Now flatten Dynamic XFA form into a standalone standard PDF!
+    let flattened =
+        export_pdf_with_mode(&raw, &updates, PdfExportMode::Flattened).expect("flatten xfa");
+    let flat_insp = inspect_pdf(&flattened, Some("grant.flattened.pdf"), &trust)
+        .expect("inspect flattened xfa");
+    assert!(!flat_insp.has_forms);
+    assert!(flat_insp.xfa_form.is_none());
+    assert!(flat_insp.form_fields.is_empty());
+    assert!(flat_insp.page_count >= 1);
+
+    let flat_doc = Document::load_mem(&flattened).unwrap();
+    assert!(!flat_doc.catalog().unwrap().has(b"AcroForm"));
+    let mut rendered_ops = String::new();
+    for (_num, pid) in flat_doc.get_pages() {
+        let pdict = flat_doc.get_dictionary(pid).unwrap();
+        let cid = pdict.get(b"Contents").unwrap().as_reference().unwrap();
+        let cstream = flat_doc.get_object(cid).unwrap().as_stream().unwrap();
+        rendered_ops.push_str(&String::from_utf8_lossy(&cstream.content));
+    }
+    assert!(rendered_ops.contains("(Grant Application Form)"));
+    assert!(rendered_ops.contains("(Rosalind Franklin)"));
+    assert!(rendered_ops.contains("(Canada)"));
+    assert!(rendered_ops.contains("(Biology, Computing)"));
+    assert!(rendered_ops.contains("(475.50)"));
+    assert!(!rendered_ops.contains("Please wait"));
+}
+
+#[test]
+fn dynamic_xfa_single_xdp_stream_and_missing_datasets_and_owner_encrypted_roundtrip() {
+    // Part A: Single-stream <xdp:xdp> without initial <xfa:datasets>, plus owner-password encryption!
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+    let mut page = Dictionary::new();
+    page.set("Type", Object::Name(b"Page".to_vec()));
+    page.set("Parent", Object::Reference(pages_id));
+    page.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]),
+    );
+    let page_id = doc.add_object(Object::Dictionary(page));
+    let mut pages = Dictionary::new();
+    pages.set("Type", Object::Name(b"Pages".to_vec()));
+    pages.set("Count", Object::Integer(1));
+    pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+    let single_xdp = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+  <template xmlns="http://www.xfa.org/schema/xfa-template/3.0/">
+    <subform name="Intake">
+      <field name="PatientName">
+        <caption><value><text>Patient Name</text></value></caption>
+        <ui><textEdit/></ui>
+        <value><text>Default Patient</text></value>
+      </field>
+      <field name="Consent">
+        <caption><value><text>Consent Signed</text></value></caption>
+        <ui><checkButton/></ui>
+      </field>
+    </subform>
+  </template>
+</xdp:xdp>"#;
+
+    let xdp_bytes = single_xdp.as_bytes().to_vec();
+    let mut xdp_dict = Dictionary::new();
+    xdp_dict.set("Length", Object::Integer(xdp_bytes.len() as i64));
+    let xdp_id = doc.add_object(Object::Stream(Stream::new(xdp_dict, xdp_bytes)));
+
+    let mut af = Dictionary::new();
+    af.set("Fields", Object::Array(vec![]));
+    af.set("XFA", Object::Reference(xdp_id));
+    let af_id = doc.add_object(Object::Dictionary(af));
+
+    let mut catalog = Dictionary::new();
+    catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+    catalog.set("Pages", Object::Reference(pages_id));
+    catalog.set("AcroForm", Object::Reference(af_id));
+    let catalog_id = doc.add_object(Object::Dictionary(catalog));
+    doc.trailer.set("Root", Object::Reference(catalog_id));
+    doc.trailer.set(
+        "ID",
+        Object::Array(vec![
+            Object::String(b"0123456789abcdef".to_vec(), StringFormat::Hexadecimal),
+            Object::String(b"0123456789abcdef".to_vec(), StringFormat::Hexadecimal),
+        ]),
+    );
+
+    let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes128CryptFilter);
+    let state = EncryptionState::try_from(EncryptionVersion::V4 {
+        document: &doc,
+        encrypt_metadata: true,
+        crypt_filters: BTreeMap::from([(b"StdCF".to_vec(), crypt_filter)]),
+        stream_filter: b"StdCF".to_vec(),
+        string_filter: b"StdCF".to_vec(),
+        owner_password: "owner-xfa-password",
+        user_password: "",
+        permissions: Permissions::PRINTABLE | Permissions::FILLABLE,
+    })
+    .expect("build encryption state");
+    doc.encrypt(&state).expect("encrypt dynamic XFA pdf");
+
+    let mut encrypted_raw = Vec::new();
+    doc.save_to(&mut encrypted_raw).unwrap();
+
+    let trust = WebTrustProvider::default();
+    let insp = inspect_pdf(&encrypted_raw, Some("encrypted-xfa.pdf"), &trust)
+        .expect("owner-encrypted XFA should auto-unlock");
+    assert!(insp.has_forms);
+    assert!(insp.diagnostics.iter().any(|d| d.code == "PDF_OWNER_ENCRYPTED"));
+    assert!(insp.diagnostics.iter().any(|d| d.code == "PDF_XFA_DYNAMIC"));
+    let xfa = insp.xfa_form.as_ref().unwrap();
+    assert!(!xfa.has_datasets);
+    assert_eq!(
+        xfa.fields[0].value,
+        FormFieldValue::Text("Default Patient".into())
+    );
+
+    let updates = vec![
+        FormFieldUpdate {
+            field_name: "Intake.PatientName".into(),
+            value: FormFieldValue::Text("Alan Turing".into()),
+        },
+        FormFieldUpdate {
+            field_name: "Intake.Consent".into(),
+            value: FormFieldValue::Bool(true),
+        },
+    ];
+    let updated = apply_form_updates(&encrypted_raw, &updates)
+        .expect("encrypted single-stream XFA update should succeed");
+    assert!(updated.starts_with(&encrypted_raw));
+
+    let reloaded = inspect_pdf(&updated, Some("encrypted-xfa.filled.pdf"), &trust)
+        .expect("re-inspect updated encrypted XFA");
+    assert!(reloaded
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "PDF_OWNER_ENCRYPTED"));
+    let xfa2 = reloaded.xfa_form.as_ref().unwrap();
+    assert!(xfa2.has_datasets);
+    assert_eq!(
+        xfa2.fields
+            .iter()
+            .find(|f| f.name == "Intake.PatientName")
+            .unwrap()
+            .value,
+        FormFieldValue::Text("Alan Turing".into())
+    );
+    assert_eq!(
+        xfa2.fields
+            .iter()
+            .find(|f| f.name == "Intake.Consent")
+            .unwrap()
+            .value,
+        FormFieldValue::Bool(true)
+    );
+
+    // Part B: Packet-array Dynamic XFA without an initial datasets packet splices one in cleanly!
+    let mut doc_no_ds = Document::with_version("1.7");
+    let p_id = doc_no_ds.new_object_id();
+    let mut pg = Dictionary::new();
+    pg.set("Type", Object::Name(b"Page".to_vec()));
+    pg.set("Parent", Object::Reference(p_id));
+    pg.set(
+        "MediaBox",
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(612),
+            Object::Integer(792),
+        ]),
+    );
+    let pg_id = doc_no_ds.add_object(Object::Dictionary(pg));
+    let mut pgs = Dictionary::new();
+    pgs.set("Type", Object::Name(b"Pages".to_vec()));
+    pgs.set("Count", Object::Integer(1));
+    pgs.set("Kids", Object::Array(vec![Object::Reference(pg_id)]));
+    doc_no_ds.objects.insert(p_id, Object::Dictionary(pgs));
+
+    let tmpl_only = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><subform name="BlankForm"><field name="Note"><caption><value><text>Note</text></value></caption><ui><textEdit/></ui></field></subform></template>"#.as_bytes().to_vec();
+    let mut td = Dictionary::new();
+    td.set("Length", Object::Integer(tmpl_only.len() as i64));
+    let tid = doc_no_ds.add_object(Object::Stream(Stream::new(td, tmpl_only)));
+    let post = b"</xdp:xdp>".to_vec();
+    let mut pd = Dictionary::new();
+    pd.set("Length", Object::Integer(post.len() as i64));
+    let pid = doc_no_ds.add_object(Object::Stream(Stream::new(pd, post)));
+
+    let mut af2 = Dictionary::new();
+    af2.set("Fields", Object::Array(vec![]));
+    af2.set(
+        "XFA",
+        Object::Array(vec![
+            Object::String(b"template".to_vec(), StringFormat::Literal),
+            Object::Reference(tid),
+            Object::String(b"postamble".to_vec(), StringFormat::Literal),
+            Object::Reference(pid),
+        ]),
+    );
+    let af2_id = doc_no_ds.add_object(Object::Dictionary(af2));
+    let mut cat2 = Dictionary::new();
+    cat2.set("Type", Object::Name(b"Catalog".to_vec()));
+    cat2.set("Pages", Object::Reference(p_id));
+    cat2.set("AcroForm", Object::Reference(af2_id));
+    let cat2_id = doc_no_ds.add_object(Object::Dictionary(cat2));
+    doc_no_ds.trailer.set("Root", Object::Reference(cat2_id));
+
+    let mut raw2 = Vec::new();
+    doc_no_ds.save_to(&mut raw2).unwrap();
+    let updated2 = apply_form_updates(
+        &raw2,
+        &[FormFieldUpdate {
+            field_name: "BlankForm.Note".into(),
+            value: FormFieldValue::Text("Created datasets packet".into()),
+        }],
+    )
+    .expect("splicing datasets packet should succeed");
+    let insp2 = inspect_pdf(&updated2, Some("spliced.pdf"), &trust).unwrap();
+    let xfa_spliced = insp2.xfa_form.as_ref().unwrap();
+    assert!(xfa_spliced.has_datasets);
+    assert_eq!(
+        xfa_spliced.fields[0].value,
+        FormFieldValue::Text("Created datasets packet".into())
+    );
+}
+

@@ -3,6 +3,8 @@ import type {
   FormFieldType,
   FormFieldValue,
   PdfFormField,
+  PdfInspection,
+  XfaField,
 } from '../types';
 
 export interface LogicalFormField {
@@ -15,6 +17,8 @@ export interface LogicalFormField {
   required: boolean;
   readOnly: boolean;
   optionLabels: string[];
+  isXfa?: boolean;
+  sectionTitle?: string;
 }
 
 export interface PdfFormSummary {
@@ -24,6 +28,14 @@ export interface PdfFormSummary {
   requiredTotal: number;
   requiredMissing: number;
   dirtyCount: number;
+}
+
+export function isDynamicXfaInspection(inspection: PdfInspection): boolean {
+  return Boolean(
+    inspection.xfaForm &&
+      inspection.xfaForm.kind === 'dynamic' &&
+      inspection.xfaForm.fields.length > 0,
+  );
 }
 
 export function formValuesEqual(
@@ -56,7 +68,7 @@ export function isFormValueEmpty(val: FormFieldValue | undefined): boolean {
   if (val.kind === 'text') return val.value.trim().length === 0;
   if (val.kind === 'choice') {
     const trimmed = val.value.trim();
-    return trimmed.length === 0 || trimmed === 'Off';
+    return trimmed.length === 0 || trimmed.toLowerCase() === 'off';
   }
   return val.value.length === 0;
 }
@@ -72,6 +84,28 @@ export function buildInitialFormValues(
     }
   }
   return map;
+}
+
+export function buildInitialXfaFormValues(
+  fields: XfaField[],
+): Record<string, FormFieldValue> {
+  const map: Record<string, FormFieldValue> = {};
+  for (const field of fields) {
+    if (field.fieldType === 'signature' || field.fieldType === 'button') continue;
+    if (!(field.name in map)) {
+      map[field.name] = cloneFormValue(field.value);
+    }
+  }
+  return map;
+}
+
+export function buildInitialInspectionFormValues(
+  inspection: PdfInspection,
+): Record<string, FormFieldValue> {
+  if (isDynamicXfaInspection(inspection) && inspection.xfaForm) {
+    return buildInitialXfaFormValues(inspection.xfaForm.fields);
+  }
+  return buildInitialFormValues(inspection.formFields);
 }
 
 export function cloneFormValue(val: FormFieldValue): FormFieldValue {
@@ -106,7 +140,7 @@ export function computeDirtyFields(
 }
 
 export function resolveChoiceOptions(
-  field: PdfFormField,
+  field: Pick<PdfFormField, 'choiceOptions' | 'options'>,
   currentSelected?: string | string[],
 ): FormChoiceOption[] {
   const base: FormChoiceOption[] =
@@ -135,7 +169,7 @@ export function resolveChoiceOptions(
 }
 
 export function formatFormFieldValue(
-  field: PdfFormField,
+  field: Pick<PdfFormField, 'fieldType' | 'password' | 'choiceOptions' | 'options'>,
   val: FormFieldValue | undefined,
   widgets?: PdfFormField[],
 ): string {
@@ -151,8 +185,12 @@ export function formatFormFieldValue(
     return trimmed.length > 0 ? trimmed : 'Empty';
   }
   if (val.kind === 'choice') {
-    if (!val.value || val.value === 'Off') return 'Unselected';
-    if (field.fieldType === 'dropdown' || field.fieldType === 'listbox') {
+    if (!val.value || val.value.toLowerCase() === 'off') return 'Unselected';
+    if (
+      field.fieldType === 'dropdown' ||
+      field.fieldType === 'listbox' ||
+      (field.fieldType === 'radio' && field.choiceOptions.length > 0)
+    ) {
       const opts = resolveChoiceOptions(field);
       const found = opts.find((o) => o.exportValue === val.value || o.label === val.value);
       return found ? found.label : val.value;
@@ -212,6 +250,62 @@ export function groupLogicalFormFields(fields: PdfFormField[]): LogicalFormField
   }
 
   return ordered;
+}
+
+function xfaFieldToShimPdfField(field: XfaField): PdfFormField {
+  return {
+    id: field.id,
+    objectId: [0, 0],
+    parentObjectId: null,
+    name: field.name,
+    tooltip: field.tooltip ?? field.label,
+    fieldType: field.fieldType,
+    pageIndex: 0,
+    rect: [0, 0, 0, 0],
+    value: field.value,
+    defaultValue: field.value,
+    options: field.choiceOptions.map((o) => o.label),
+    choiceOptions: field.choiceOptions,
+    onState: field.onValue ?? null,
+    optionLabel: field.label,
+    multiline: field.multiline,
+    password: field.password,
+    comb: field.comb,
+    editable: field.editable,
+    multiSelect: field.multiSelect,
+    mutuallyExclusive: false,
+    noToggleToOff: false,
+    readOnly: field.readOnly,
+    required: field.required,
+    hidden: false,
+    maxLen: field.maxLen ?? null,
+    alignment: field.alignment,
+    fontSize: null,
+  };
+}
+
+export function groupInspectionFormFields(inspection: PdfInspection): LogicalFormField[] {
+  if (isDynamicXfaInspection(inspection) && inspection.xfaForm) {
+    return inspection.xfaForm.fields
+      .filter((f) => f.fieldType !== 'signature' && f.fieldType !== 'button')
+      .map((field) => {
+        const shim = xfaFieldToShimPdfField(field);
+        return {
+          name: field.name,
+          label: field.label,
+          fieldType: field.fieldType,
+          primaryField: shim,
+          widgets: [shim],
+          pageIndex: 0,
+          required: field.required,
+          readOnly: field.readOnly,
+          optionLabels: field.choiceOptions.map((o) => o.label),
+          isXfa: true,
+          sectionTitle: field.sectionTitle,
+        };
+      });
+  }
+  return groupLogicalFormFields(inspection.formFields);
 }
 
 export function summarizeFormProgress(
