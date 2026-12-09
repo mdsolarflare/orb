@@ -19,6 +19,23 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    groups:
+      # RustCrypto crates share ASN.1/SPKI/OID/digest/signature types in lockstep;
+      # group them so coordinated releases arrive in a single PR instead of breaking individually.
+      rustcrypto:
+        patterns:
+          - "cms"
+          - "const-oid"
+          - "der"
+          - "ecdsa"
+          - "p256"
+          - "p384"
+          - "rsa"
+          - "sha1"
+          - "sha2"
+          - "signature"
+          - "spki"
+          - "x509-cert"
 
   # GitHub Actions (keeps SHA-pinned action versions up to date)
   - package-ecosystem: "github-actions"
