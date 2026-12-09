@@ -102,6 +102,10 @@ class OrbWorkerClient {
     return this.call<Uint8Array>({ method: 'exportPdfForms', rawPdf, updates });
   }
 
+  exportPdfFormsFlattened(rawPdf: Uint8Array, updates: FormFieldUpdate[]): Promise<Uint8Array> {
+    return this.call<Uint8Array>({ method: 'exportPdfFormsFlattened', rawPdf, updates });
+  }
+
   reverifyPdf(
     rawPdf: Uint8Array,
     filename: string | undefined,

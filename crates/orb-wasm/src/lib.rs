@@ -75,6 +75,14 @@ pub fn export_pdf_forms(raw_pdf: &[u8], updates_json: &str) -> Result<Vec<u8>, J
 }
 
 #[wasm_bindgen]
+pub fn export_pdf_forms_flattened(raw_pdf: &[u8], updates_json: &str) -> Result<Vec<u8>, JsValue> {
+    let updates: Vec<FormFieldUpdate> =
+        serde_json::from_str(updates_json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    orb_engine::export_pdf_forms_flattened(raw_pdf, &updates)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+#[wasm_bindgen]
 pub fn reverify_pdf(
     raw_pdf: &[u8],
     filename: Option<String>,

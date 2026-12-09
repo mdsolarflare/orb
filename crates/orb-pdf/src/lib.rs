@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use forms::{
-    FormFieldType, FormFieldUpdate, FormFieldValue, PdfFormField, PdfPageMetrics,
-    apply_form_updates,
+    FormChoiceOption, FormFieldType, FormFieldUpdate, FormFieldValue, PdfExportMode, PdfFormField,
+    PdfPageMetrics, TextFieldAlign, apply_form_updates, export_pdf_with_mode, flatten_form_pdf,
 };
 pub use signature::{
     CertificateInfo, CoverageStatus, IntegrityStatus, PdfSignatureReport,
@@ -21,7 +21,7 @@ pub use trust::{CertificateTrustProvider, TrustEvaluation, TrustStatus, WebTrust
 pub enum PdfError {
     #[error("failed to parse PDF structure: {0}")]
     Parse(String),
-    #[error("PDF is encrypted; password-protected PDFs are not yet supported for form/signature inspection")]
+    #[error("PDF is password-protected; encrypted PDFs that require an open password are not yet supported")]
     Encrypted,
     #[error("no AcroForm dictionary found in PDF")]
     NoAcroForm,
@@ -57,16 +57,39 @@ pub struct PdfInspection {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Loads a PDF document from memory, automatically unlocking owner-password-restricted PDFs
+/// that use an empty user password (standard for many fillable government/HR/Adobe forms).
+pub(crate) fn load_pdf_document(raw_bytes: &[u8]) -> Result<Document, PdfError> {
+    let options = lopdf::LoadOptions::with_password("");
+    let doc = match Document::load_mem_with_options(raw_bytes, options) {
+        Ok(d) => d,
+        Err(lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_)) => {
+            return Err(PdfError::Encrypted);
+        }
+        Err(e) => return Err(PdfError::Parse(e.to_string())),
+    };
+
+    if doc.is_encrypted() {
+        return Err(PdfError::Encrypted);
+    }
+
+    Ok(doc)
+}
+
 pub fn inspect_pdf(
     raw_bytes: &[u8],
     filename: Option<&str>,
     trust_provider: &dyn CertificateTrustProvider,
 ) -> Result<PdfInspection, PdfError> {
-    let doc = Document::load_mem(raw_bytes).map_err(|e| PdfError::Parse(e.to_string()))?;
+    let doc = load_pdf_document(raw_bytes)?;
 
     let mut diagnostics = Vec::new();
-    if doc.is_encrypted() {
-        return Err(PdfError::Encrypted);
+    if doc.was_encrypted() {
+        diagnostics.push(Diagnostic {
+            severity: DiagnosticSeverity::Info,
+            code: "PDF_OWNER_ENCRYPTED".into(),
+            message: "This PDF has owner-password security restrictions with no open password. Orb unlocked it locally so you can inspect and fill form fields; incremental exports preserve original encryption.".into(),
+        });
     }
 
     let (title, author, subject) = extract_info_metadata(&doc);
@@ -81,10 +104,31 @@ pub fn inspect_pdf(
     let form_fields = forms::extract_form_fields(&doc, &pages);
     let signatures = signature::inspect_signatures(raw_bytes, &doc, &pages, trust_provider);
 
-    if !signatures.is_empty() && !form_fields.is_empty() {
+    let has_signatures = !signatures.is_empty();
+    let has_forms = form_fields
+        .iter()
+        .any(|f| f.field_type != FormFieldType::Signature && !f.hidden);
+
+    if has_xfa_form(&doc) {
+        if has_forms {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "PDF_XFA_HYBRID".into(),
+                message: "This PDF includes both AcroForm and legacy XFA definitions. Exporting updates the AcroForm fields and clears stale XFA overrides so filled values display reliably across PDF viewers.".into(),
+            });
+        } else {
+            diagnostics.push(Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "PDF_XFA_ONLY".into(),
+                message: "This PDF uses a dynamic XFA form without standard AcroForm fields. Dynamic XFA-only forms are not yet editable.".into(),
+            });
+        }
+    }
+
+    if has_signatures && !form_fields.is_empty() {
         let fillable = form_fields
             .iter()
-            .any(|f| f.field_type != FormFieldType::Signature && !f.read_only);
+            .any(|f| f.field_type != FormFieldType::Signature && !f.read_only && !f.hidden);
         if fillable {
             diagnostics.push(Diagnostic {
                 severity: DiagnosticSeverity::Warning,
@@ -93,11 +137,6 @@ pub fn inspect_pdf(
             });
         }
     }
-
-    let has_signatures = !signatures.is_empty();
-    let has_forms = form_fields
-        .iter()
-        .any(|f| f.field_type != FormFieldType::Signature);
 
     Ok(PdfInspection {
         title: title.or(fallback_title),
@@ -115,6 +154,21 @@ pub fn inspect_pdf(
     })
 }
 
+fn has_xfa_form(doc: &Document) -> bool {
+    let Ok(catalog) = doc.catalog() else {
+        return false;
+    };
+    let Ok(af_obj) = catalog.get(b"AcroForm") else {
+        return false;
+    };
+    let af_dict = match af_obj {
+        Object::Reference(id) => doc.get_dictionary(*id).ok(),
+        Object::Dictionary(d) => Some(d),
+        _ => None,
+    };
+    af_dict.map(|af| af.has(b"XFA")).unwrap_or(false)
+}
+
 fn extract_info_metadata(doc: &Document) -> (Option<String>, Option<String>, Option<String>) {
     let Ok(info_ref) = doc.trailer.get(b"Info") else {
         return (None, None, None);
@@ -128,10 +182,32 @@ fn extract_info_metadata(doc: &Document) -> (Option<String>, Option<String>, Opt
         return (None, None, None);
     };
     (
-        read_pdf_string(dict, b"Title"),
-        read_pdf_string(dict, b"Author"),
-        read_pdf_string(dict, b"Subject"),
+        resolve_pdf_string(doc, dict, b"Title"),
+        resolve_pdf_string(doc, dict, b"Author"),
+        resolve_pdf_string(doc, dict, b"Subject"),
     )
+}
+
+pub(crate) fn resolve_object<'a>(doc: &'a Document, mut obj: &'a Object) -> Option<&'a Object> {
+    for _ in 0..8 {
+        match obj {
+            Object::Reference(id) => {
+                obj = doc.get_object(*id).ok()?;
+            }
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_pdf_string(
+    doc: &Document,
+    dict: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<String> {
+    let raw = dict.get(key).ok()?;
+    let obj = resolve_object(doc, raw)?;
+    pdf_object_to_string(obj)
 }
 
 pub(crate) fn read_pdf_string(dict: &lopdf::Dictionary, key: &[u8]) -> Option<String> {
@@ -147,6 +223,22 @@ pub(crate) fn pdf_object_to_string(obj: &Object) -> Option<String> {
     }
 }
 
+/// Encodes a Rust string into a spec-compliant PDF text string (`ISO 32000-1 §7.9.2.2`):
+/// pure ASCII uses literal strings, while any non-ASCII Unicode uses UTF-16BE with BOM (`0xFE 0xFF`).
+pub(crate) fn encode_pdf_text_string(s: &str) -> Object {
+    if s.is_ascii() {
+        Object::String(s.as_bytes().to_vec(), lopdf::StringFormat::Literal)
+    } else {
+        let mut bytes = Vec::with_capacity(2 + s.len() * 2);
+        bytes.push(0xFE);
+        bytes.push(0xFF);
+        for unit in s.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        Object::String(bytes, lopdf::StringFormat::Hexadecimal)
+    }
+}
+
 pub(crate) fn decode_pdf_text_string(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let units: Vec<u16> = bytes[2..]
@@ -154,10 +246,67 @@ pub(crate) fn decode_pdf_text_string(bytes: &[u8]) -> String {
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         String::from_utf16_lossy(&units)
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        String::from_utf8_lossy(&bytes[3..]).into_owned()
+    } else if bytes.is_ascii() {
+        String::from_utf8_lossy(bytes).into_owned()
     } else if let Ok(s) = std::str::from_utf8(bytes) {
         s.to_string()
     } else {
-        bytes.iter().map(|&b| char::from(b)).collect()
+        bytes.iter().map(|&b| decode_pdf_doc_encoding_byte(b)).collect()
+    }
+}
+
+/// ISO 32000-1 Annex D.2 PDFDocEncoding mapping for bytes 0x00..=0xFF.
+fn decode_pdf_doc_encoding_byte(b: u8) -> char {
+    match b {
+        0x18 => '\u{02D8}', // breve
+        0x19 => '\u{02C7}', // caron
+        0x1A => '\u{02C6}', // circumflex
+        0x1B => '\u{02D9}', // dotaccent
+        0x1C => '\u{02DD}', // hungarumlaut
+        0x1D => '\u{02DB}', // ogonek
+        0x1E => '\u{02DA}', // ring
+        0x1F => '\u{02DC}', // tilde
+        0x80 => '\u{2022}', // bullet
+        0x81 => '\u{2020}', // dagger
+        0x82 => '\u{2021}', // daggerdbl
+        0x83 => '\u{2026}', // ellipsis
+        0x84 => '\u{2014}', // emdash
+        0x85 => '\u{2013}', // endash
+        0x86 => '\u{0192}', // florin
+        0x87 => '\u{2044}', // fraction
+        0x88 => '\u{2039}', // guilsinglleft
+        0x89 => '\u{203A}', // guilsinglright
+        0x8A => '\u{2212}', // minus
+        0x8B => '\u{2030}', // perthousand
+        0x8C => '\u{201E}', // quotedblbase
+        0x8D => '\u{201C}', // quotedblleft
+        0x8E => '\u{201D}', // quotedblright
+        0x8F => '\u{2018}', // quoteleft
+        0x90 => '\u{2019}', // quoteright
+        0x91 => '\u{201A}', // quotesinglbase
+        0x92 => '\u{2122}', // trademark
+        0x93 => '\u{FB01}', // fi
+        0x94 => '\u{FB02}', // fl
+        0x95 => '\u{0141}', // Lslash
+        0x96 => '\u{0152}', // OE
+        0x97 => '\u{0160}', // Scaron
+        0x98 => '\u{0178}', // Ydieresis
+        0x99 => '\u{017D}', // Zcaron
+        0x9A => '\u{0131}', // dotlessi
+        0x9B => '\u{0142}', // lslash
+        0x9C => '\u{0153}', // oe
+        0x9D => '\u{0161}', // scaron
+        0x9E => '\u{017E}', // zcaron
+        0xA0 => '\u{20AC}', // Euro
+        _ => char::from(b),
     }
 }
 

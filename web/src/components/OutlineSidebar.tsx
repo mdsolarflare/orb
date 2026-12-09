@@ -1,5 +1,6 @@
 import React from 'react';
 import type { Diagnostic, OpenedDocument } from '../types';
+import { groupLogicalFormFields } from '../utils/pdfForms';
 
 interface OutlineSidebarProps {
   document: OpenedDocument;
@@ -82,9 +83,7 @@ export const OutlineSidebar: React.FC<OutlineSidebarProps> = ({
               <dt>Signatures</dt>
               <dd>{doc.inspection.signatures.length}</dd>
               <dt>Form Fields</dt>
-              <dd>
-                {doc.inspection.formFields.filter((f) => f.fieldType !== 'signature').length}
-              </dd>
+              <dd>{groupLogicalFormFields(doc.inspection.formFields).length}</dd>
             </>
           ) : (
             <>

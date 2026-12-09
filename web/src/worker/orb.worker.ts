@@ -4,6 +4,7 @@ import init, {
   export_ir_to_docx,
   export_ir_to_markdown,
   export_pdf_forms,
+  export_pdf_forms_flattened,
   generate_sample,
   list_samples,
   open_document,
@@ -35,6 +36,11 @@ export type WorkerPayload =
   | { method: 'exportIrToDocx'; ir: DocumentIr }
   | {
       method: 'exportPdfForms';
+      rawPdf: Uint8Array;
+      updates: FormFieldUpdate[];
+    }
+  | {
+      method: 'exportPdfFormsFlattened';
       rawPdf: Uint8Array;
       updates: FormFieldUpdate[];
     }
@@ -113,6 +119,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         break;
       case 'exportPdfForms':
         result = export_pdf_forms(req.rawPdf, JSON.stringify(req.updates));
+        break;
+      case 'exportPdfFormsFlattened':
+        result = export_pdf_forms_flattened(req.rawPdf, JSON.stringify(req.updates));
         break;
       case 'reverifyPdf':
         result = reverify_pdf(

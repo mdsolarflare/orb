@@ -12,15 +12,26 @@ import type {
   PdfPageMetrics,
   PdfSignatureReport,
 } from '../types';
+import { computeCombGeometry, resolveChoiceOptions } from '../utils/pdfForms';
+
+export interface FocusFieldRequest {
+  fieldId: string;
+  pageIndex: number;
+  nonce: number;
+}
 
 interface PdfWorkspaceProps {
   rawPdf: Uint8Array;
   inspection: PdfInspection;
   zoom: number;
   jumpToPageRequest: { page: number; nonce: number } | null;
+  focusFieldRequest: FocusFieldRequest | null;
   formValues: Record<string, FormFieldValue>;
   dirtyFields: Set<string>;
+  highlightFields: boolean;
+  activeFieldName: string | null;
   onFieldChange: (fieldName: string, value: FormFieldValue) => void;
+  onActiveFieldChange: (fieldName: string | null) => void;
   onVisiblePageChange: (pageIndex: number) => void;
   onSelectSignature: (sig: PdfSignatureReport | null) => void;
 }
@@ -34,7 +45,10 @@ interface PdfPageCanvasProps {
   signatures: PdfSignatureReport[];
   formValues: Record<string, FormFieldValue>;
   dirtyFields: Set<string>;
+  highlightFields: boolean;
+  activeFieldName: string | null;
   onFieldChange: (fieldName: string, value: FormFieldValue) => void;
+  onActiveFieldChange: (fieldName: string | null) => void;
   onSelectSignature: (sig: PdfSignatureReport | null) => void;
   registerPageEl: (pageIndex: number, el: HTMLDivElement | null) => void;
 }
@@ -48,7 +62,10 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
   signatures,
   formValues,
   dirtyFields,
+  highlightFields,
+  activeFieldName,
   onFieldChange,
+  onActiveFieldChange,
   onSelectSignature,
   registerPageEl,
 }) => {
@@ -86,6 +103,8 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
     return map;
   }, [signatures]);
 
+  const visibleFields = useMemo(() => fields.filter((f) => !f.hidden), [fields]);
+
   return (
     <div
       ref={(el) => registerPageEl(metrics.pageIndex, el)}
@@ -111,12 +130,20 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
         ))}
       </div>
 
-      <div className="orb-pdf-form-layer">
-        {fields.map((field) => {
+      <div
+        className={`orb-pdf-form-layer ${highlightFields ? '' : 'is-subtle'}`}
+      >
+        {visibleFields.map((field) => {
           const box = pdfRectToViewport(field.rect, metrics, scale);
           const curVal = formValues[field.name] ?? field.value;
           const dirty = dirtyFields.has(field.name);
-          const fontSize = Math.max(10, Math.min(14, Math.round(box.height * 0.54)));
+          const isActive = activeFieldName === field.name;
+          const baseFontSize = field.fontSize
+            ? Math.max(7, Math.min(box.height * 0.85, field.fontSize * scale))
+            : Math.max(8, Math.min(14, Math.round(box.height * 0.58)));
+          const titleText = field.tooltip?.trim() || field.optionLabel || field.name;
+          const stateClasses = `${dirty ? 'is-dirty' : ''} ${isActive ? 'is-active' : ''} ${field.readOnly ? 'is-readonly' : ''}`;
+          const domId = `pdf-field-${field.id}`;
 
           if (field.fieldType === 'signature') {
             const sig = sigByField.get(field.name) ?? signatures[0] ?? null;
@@ -132,33 +159,51 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
                   width: `${box.width}px`,
                   height: `${box.height}px`,
                 }}
-                title={`Inspect digital signature: ${field.name}`}
-                aria-label={`Inspect digital signature ${field.name}`}
+                title={`Inspect digital signature: ${titleText}`}
+                aria-label={`Inspect digital signature ${titleText}`}
                 onClick={() => onSelectSignature(sig)}
               />
             );
           }
 
           if (field.fieldType === 'checkbox') {
-            const checked = curVal.kind === 'bool' ? curVal.value : false;
+            const targetState = field.onState ?? 'Yes';
+            const checked = field.mutuallyExclusive
+              ? curVal.kind === 'choice' && curVal.value === targetState
+              : curVal.kind === 'bool'
+                ? curVal.value
+                : false;
+
             return (
               <input
                 key={field.id}
-                id={`pdf-field-${field.name}`}
+                id={domId}
+                data-field-name={field.name}
                 type="checkbox"
-                className="orb-pdf-field-checkbox"
+                className={`orb-pdf-field-checkbox ${stateClasses}`}
                 checked={checked}
                 disabled={field.readOnly}
-                aria-label={field.name}
+                required={field.required}
+                aria-label={titleText}
+                title={titleText}
                 style={{
                   left: `${box.left}px`,
                   top: `${box.top}px`,
                   width: `${box.width}px`,
                   height: `${box.height}px`,
                 }}
-                onChange={(e) =>
-                  onFieldChange(field.name, { kind: 'bool', value: e.target.checked })
-                }
+                onFocus={() => onActiveFieldChange(field.name)}
+                onBlur={() => onActiveFieldChange(null)}
+                onChange={(e) => {
+                  if (field.mutuallyExclusive) {
+                    onFieldChange(field.name, {
+                      kind: 'choice',
+                      value: e.target.checked ? targetState : 'Off',
+                    });
+                  } else {
+                    onFieldChange(field.name, { kind: 'bool', value: e.target.checked });
+                  }
+                }}
               />
             );
           }
@@ -166,20 +211,35 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
           if (field.fieldType === 'radio') {
             const targetState = field.onState ?? 'Yes';
             const selected = curVal.kind === 'choice' && curVal.value === targetState;
+            const radioLabel = field.optionLabel
+              ? `${field.tooltip?.trim() || field.name}: ${field.optionLabel}`
+              : `${field.tooltip?.trim() || field.name}: ${targetState}`;
+
             return (
               <input
                 key={field.id}
+                id={domId}
+                data-field-name={field.name}
                 type="radio"
                 name={`pdf-radio-${field.name}`}
-                className="orb-pdf-field-radio"
+                className={`orb-pdf-field-radio ${stateClasses}`}
                 checked={selected}
                 disabled={field.readOnly}
-                aria-label={`${field.name}: ${targetState}`}
+                required={field.required}
+                aria-label={radioLabel}
+                title={radioLabel}
                 style={{
                   left: `${box.left}px`,
                   top: `${box.top}px`,
                   width: `${box.width}px`,
                   height: `${box.height}px`,
+                }}
+                onFocus={() => onActiveFieldChange(field.name)}
+                onBlur={() => onActiveFieldChange(null)}
+                onClick={() => {
+                  if (selected && !field.noToggleToOff && !field.readOnly) {
+                    onFieldChange(field.name, { kind: 'choice', value: 'Off' });
+                  }
                 }}
                 onChange={() =>
                   onFieldChange(field.name, { kind: 'choice', value: targetState })
@@ -188,33 +248,185 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
             );
           }
 
-          if (field.fieldType === 'dropdown' || field.fieldType === 'listbox') {
+          if (field.fieldType === 'dropdown') {
             const selectedVal = curVal.kind === 'choice' ? curVal.value : '';
-            const opts = field.options.includes(selectedVal) || !selectedVal
-              ? field.options
-              : [selectedVal, ...field.options];
+            const opts = resolveChoiceOptions(field, selectedVal);
+            const matchedOpt = opts.find(
+              (o) => o.exportValue === selectedVal || o.label === selectedVal,
+            );
+            const normalizedVal = matchedOpt ? matchedOpt.exportValue : selectedVal;
+
+            if (field.editable) {
+              const listId = `pdf-datalist-${field.id}`;
+              return (
+                <React.Fragment key={field.id}>
+                  <input
+                    id={domId}
+                    data-field-name={field.name}
+                    type="text"
+                    list={listId}
+                    className={`orb-pdf-field ${stateClasses}`}
+                    value={selectedVal}
+                    readOnly={field.readOnly}
+                    required={field.required}
+                    aria-label={titleText}
+                    title={titleText}
+                    style={{
+                      left: `${box.left}px`,
+                      top: `${box.top}px`,
+                      width: `${box.width}px`,
+                      height: `${box.height}px`,
+                      fontSize: `${baseFontSize}px`,
+                      textAlign: field.alignment,
+                      padding: box.height < 18 ? '0 3px' : '1px 4px',
+                    }}
+                    onFocus={() => onActiveFieldChange(field.name)}
+                    onBlur={() => onActiveFieldChange(null)}
+                    onChange={(e) =>
+                      onFieldChange(field.name, { kind: 'choice', value: e.target.value })
+                    }
+                  />
+                  <datalist id={listId}>
+                    {opts.map((opt, idx) => (
+                      <option key={`${opt.exportValue}-${idx}`} value={opt.exportValue}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </datalist>
+                </React.Fragment>
+              );
+            }
+
+            const hasEmptyOpt = opts.some((o) => o.exportValue === '');
             return (
               <select
                 key={field.id}
-                id={`pdf-field-${field.name}`}
-                className={`orb-pdf-field ${dirty ? 'is-dirty' : ''}`}
-                value={selectedVal}
+                id={domId}
+                data-field-name={field.name}
+                className={`orb-pdf-field ${stateClasses}`}
+                value={normalizedVal}
                 disabled={field.readOnly}
-                aria-label={field.name}
+                required={field.required}
+                aria-label={titleText}
+                title={titleText}
                 style={{
                   left: `${box.left}px`,
                   top: `${box.top}px`,
                   width: `${box.width}px`,
                   height: `${box.height}px`,
-                  fontSize: `${fontSize}px`,
+                  fontSize: `${baseFontSize}px`,
+                  padding: box.height < 18 ? '0 2px' : '1px 4px',
                 }}
+                onFocus={() => onActiveFieldChange(field.name)}
+                onBlur={() => onActiveFieldChange(null)}
                 onChange={(e) =>
                   onFieldChange(field.name, { kind: 'choice', value: e.target.value })
                 }
               >
-                {opts.map((opt) => (
-                  <option key={opt} value={opt}>
-                    {opt}
+                {!hasEmptyOpt && <option value="" />}
+                {opts.map((opt, idx) => (
+                  <option key={`${opt.exportValue}-${idx}`} value={opt.exportValue}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            );
+          }
+
+          if (field.fieldType === 'listbox') {
+            const multiSelected =
+              curVal.kind === 'multiChoice'
+                ? curVal.value
+                : curVal.kind === 'choice' && curVal.value
+                  ? [curVal.value]
+                  : [];
+            const opts = resolveChoiceOptions(
+              field,
+              field.multiSelect ? multiSelected : multiSelected[0] ?? '',
+            );
+            const listFontSize = field.fontSize
+              ? Math.max(8, field.fontSize * scale)
+              : Math.max(9, Math.round(10 * scale));
+            const visibleRows = Math.max(
+              2,
+              Math.min(Math.max(2, opts.length), Math.round(box.height / (listFontSize * 1.45))),
+            );
+
+            if (field.multiSelect) {
+              const normalizedSelected = multiSelected.map((val) => {
+                const found = opts.find((o) => o.exportValue === val || o.label === val);
+                return found ? found.exportValue : val;
+              });
+              return (
+                <select
+                  key={field.id}
+                  id={domId}
+                  data-field-name={field.name}
+                  multiple
+                  size={visibleRows}
+                  className={`orb-pdf-field orb-pdf-field-listbox ${stateClasses}`}
+                  value={normalizedSelected}
+                  disabled={field.readOnly}
+                  required={field.required}
+                  aria-label={titleText}
+                  title={titleText}
+                  style={{
+                    left: `${box.left}px`,
+                    top: `${box.top}px`,
+                    width: `${box.width}px`,
+                    height: `${box.height}px`,
+                    fontSize: `${listFontSize}px`,
+                  }}
+                  onFocus={() => onActiveFieldChange(field.name)}
+                  onBlur={() => onActiveFieldChange(null)}
+                  onChange={(e) => {
+                    const values = Array.from(e.target.selectedOptions, (o) => o.value);
+                    onFieldChange(field.name, { kind: 'multiChoice', value: values });
+                  }}
+                >
+                  {opts.map((opt, idx) => (
+                    <option key={`${opt.exportValue}-${idx}`} value={opt.exportValue}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              );
+            }
+
+            const singleVal = multiSelected[0] ?? '';
+            const matchedSingle = opts.find(
+              (o) => o.exportValue === singleVal || o.label === singleVal,
+            );
+            const normalizedSingle = matchedSingle ? matchedSingle.exportValue : singleVal;
+
+            return (
+              <select
+                key={field.id}
+                id={domId}
+                data-field-name={field.name}
+                size={visibleRows}
+                className={`orb-pdf-field orb-pdf-field-listbox ${stateClasses}`}
+                value={normalizedSingle}
+                disabled={field.readOnly}
+                required={field.required}
+                aria-label={titleText}
+                title={titleText}
+                style={{
+                  left: `${box.left}px`,
+                  top: `${box.top}px`,
+                  width: `${box.width}px`,
+                  height: `${box.height}px`,
+                  fontSize: `${listFontSize}px`,
+                }}
+                onFocus={() => onActiveFieldChange(field.name)}
+                onBlur={() => onActiveFieldChange(null)}
+                onChange={(e) =>
+                  onFieldChange(field.name, { kind: 'choice', value: e.target.value })
+                }
+              >
+                {opts.map((opt, idx) => (
+                  <option key={`${opt.exportValue}-${idx}`} value={opt.exportValue}>
+                    {opt.label}
                   </option>
                 ))}
               </select>
@@ -224,45 +436,102 @@ const PdfPageView: React.FC<PdfPageCanvasProps> = ({
           if (field.fieldType === 'text') {
             const textVal = curVal.kind === 'text' ? curVal.value : '';
             if (field.multiline) {
+              const areaFontSize = field.fontSize
+                ? Math.max(7, field.fontSize * scale)
+                : Math.max(9, Math.round(10.5 * scale));
               return (
                 <textarea
                   key={field.id}
-                  id={`pdf-field-${field.name}`}
-                  className={`orb-pdf-field orb-pdf-field-textarea ${dirty ? 'is-dirty' : ''}`}
+                  id={domId}
+                  data-field-name={field.name}
+                  className={`orb-pdf-field orb-pdf-field-textarea ${stateClasses}`}
                   value={textVal}
                   readOnly={field.readOnly}
+                  required={field.required}
                   maxLength={field.maxLen ?? undefined}
-                  aria-label={field.name}
+                  aria-label={titleText}
+                  title={titleText}
                   style={{
                     left: `${box.left}px`,
                     top: `${box.top}px`,
                     width: `${box.width}px`,
                     height: `${box.height}px`,
-                    fontSize: `${Math.max(10, Math.round(11 * scale))}px`,
+                    fontSize: `${areaFontSize}px`,
+                    textAlign: field.alignment,
                   }}
+                  onFocus={() => onActiveFieldChange(field.name)}
+                  onBlur={() => onActiveFieldChange(null)}
                   onChange={(e) =>
                     onFieldChange(field.name, { kind: 'text', value: e.target.value })
                   }
                 />
               );
             }
+
+            if (field.comb && field.maxLen && field.maxLen > 0) {
+              const comb = computeCombGeometry(
+                box.width,
+                box.height,
+                field.maxLen,
+                field.fontSize,
+                scale,
+              );
+              return (
+                <input
+                  key={field.id}
+                  id={domId}
+                  data-field-name={field.name}
+                  type="text"
+                  className={`orb-pdf-field orb-pdf-field-comb ${stateClasses}`}
+                  value={textVal}
+                  readOnly={field.readOnly}
+                  required={field.required}
+                  maxLength={field.maxLen}
+                  aria-label={titleText}
+                  title={titleText}
+                  style={{
+                    left: `${box.left}px`,
+                    top: `${box.top}px`,
+                    width: `${box.width}px`,
+                    height: `${box.height}px`,
+                    fontSize: `${comb.fontSize}px`,
+                    letterSpacing: `${comb.letterSpacing}px`,
+                    paddingLeft: `${comb.paddingLeft}px`,
+                    paddingRight: '0px',
+                  }}
+                  onFocus={() => onActiveFieldChange(field.name)}
+                  onBlur={() => onActiveFieldChange(null)}
+                  onChange={(e) =>
+                    onFieldChange(field.name, { kind: 'text', value: e.target.value })
+                  }
+                />
+              );
+            }
+
             return (
               <input
                 key={field.id}
-                id={`pdf-field-${field.name}`}
+                id={domId}
+                data-field-name={field.name}
                 type={field.password ? 'password' : 'text'}
-                className={`orb-pdf-field ${dirty ? 'is-dirty' : ''}`}
+                className={`orb-pdf-field ${stateClasses}`}
                 value={textVal}
                 readOnly={field.readOnly}
+                required={field.required}
                 maxLength={field.maxLen ?? undefined}
-                aria-label={field.name}
+                aria-label={titleText}
+                title={titleText}
                 style={{
                   left: `${box.left}px`,
                   top: `${box.top}px`,
                   width: `${box.width}px`,
                   height: `${box.height}px`,
-                  fontSize: `${fontSize}px`,
+                  fontSize: `${baseFontSize}px`,
+                  textAlign: field.alignment,
+                  padding: box.height < 18 ? '0 3px' : '1px 4px',
                 }}
+                onFocus={() => onActiveFieldChange(field.name)}
+                onBlur={() => onActiveFieldChange(null)}
                 onChange={(e) =>
                   onFieldChange(field.name, { kind: 'text', value: e.target.value })
                 }
@@ -284,9 +553,13 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
   inspection,
   zoom,
   jumpToPageRequest,
+  focusFieldRequest,
   formValues,
   dirtyFields,
+  highlightFields,
+  activeFieldName,
   onFieldChange,
+  onActiveFieldChange,
   onVisiblePageChange,
   onSelectSignature,
 }) => {
@@ -336,6 +609,22 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }, [jumpToPageRequest]);
+
+  useEffect(() => {
+    if (!focusFieldRequest) return;
+    const targetInput = document.getElementById(
+      `pdf-field-${focusFieldRequest.fieldId}`,
+    ) as HTMLElement | null;
+    if (targetInput) {
+      targetInput.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      targetInput.focus({ preventScroll: true });
+      return;
+    }
+    const pageEl = pageElsRef.current.get(focusFieldRequest.pageIndex);
+    if (pageEl) {
+      pageEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [focusFieldRequest]);
 
   useEffect(() => {
     const container = scrollRef.current;
@@ -391,9 +680,9 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
       {inspection.hasSignatures && dirtyFields.size > 0 && (
         <div className="orb-banner warning" role="status">
           <span>
-            Form fields modified on a signed PDF ({dirtyFields.size} edited). Exporting appends a
-            PDF incremental update that preserves original signature bytes while marking post-signing
-            changes.
+            Form fields modified on a signed PDF ({dirtyFields.size} edited). Saving an editable
+            PDF appends an incremental update that preserves original signature bytes while marking
+            post-signing changes.
           </span>
         </div>
       )}
@@ -417,7 +706,10 @@ export const PdfWorkspace: React.FC<PdfWorkspaceProps> = ({
               signatures={inspection.signatures}
               formValues={formValues}
               dirtyFields={dirtyFields}
+              highlightFields={highlightFields}
+              activeFieldName={activeFieldName}
               onFieldChange={onFieldChange}
+              onActiveFieldChange={onActiveFieldChange}
               onSelectSignature={onSelectSignature}
               registerPageEl={registerPageEl}
             />

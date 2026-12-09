@@ -1020,11 +1020,18 @@ textarea {
   border-radius: 2px;
   font-family: var(--orb-font-ui);
   padding: 1px 4px;
+  line-height: 1.2;
   transition: border-color var(--orb-transition), background var(--orb-transition);
 }
 
+.orb-pdf-form-layer.is-subtle .orb-pdf-field {
+  border-color: transparent;
+  background: transparent;
+}
+
 .orb-pdf-field:hover,
-.orb-pdf-field:focus {
+.orb-pdf-field:focus,
+.orb-pdf-field.is-active {
   border-color: var(--orb-accent);
   background: var(--orb-base);
   outline: none;
@@ -1035,10 +1042,31 @@ textarea {
   background: color-mix(in oklch, var(--orb-warning) 10%, var(--orb-base));
 }
 
+.orb-pdf-form-layer.is-subtle .orb-pdf-field.is-dirty {
+  border-color: transparent;
+  background: transparent;
+}
+
+.orb-pdf-field.is-readonly {
+  border-style: dashed;
+  border-color: var(--orb-border);
+  background: color-mix(in oklch, var(--orb-surface-2) 60%, transparent);
+  cursor: default;
+}
+
 .orb-pdf-field-textarea {
   resize: none;
   line-height: 1.3;
   padding: 3px 5px;
+}
+
+.orb-pdf-field-comb {
+  font-family: var(--orb-font-mono);
+  overflow: hidden;
+}
+
+.orb-pdf-field-listbox {
+  padding: 2px 3px;
 }
 
 .orb-pdf-field-checkbox,
@@ -1048,6 +1076,18 @@ textarea {
   margin: 0;
   cursor: pointer;
   accent-color: var(--orb-accent);
+}
+
+.orb-pdf-field-checkbox.is-dirty,
+.orb-pdf-field-radio.is-dirty {
+  outline: 1.5px solid var(--orb-warning);
+  outline-offset: 1px;
+}
+
+.orb-pdf-field-checkbox.is-active,
+.orb-pdf-field-radio.is-active {
+  outline: 2px solid var(--orb-accent);
+  outline-offset: 1px;
 }
 
 .orb-pdf-sig-hotspot {
@@ -1079,7 +1119,79 @@ textarea {
   line-height: 1;
 }
 
+/* ==================== PDF Split Export Button ==================== */
+
+.orb-split-menu {
+  position: relative;
+  display: inline-flex;
+}
+
+.orb-split-btn {
+  display: inline-flex;
+  align-items: center;
+}
+
+.orb-split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.orb-split-caret {
+  width: 24px;
+  padding: 0;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  border-left: 1px solid color-mix(in oklch, var(--orb-border) 70%, transparent);
+}
+
+.orb-split-caret.primary {
+  border-left-color: color-mix(in oklch, var(--orb-base) 26%, transparent);
+}
+
+.orb-export-dropdown {
+  left: auto;
+  right: 0;
+  min-width: 272px;
+}
+
+.orb-export-menu-item {
+  align-items: flex-start;
+  justify-content: space-between;
+  padding: 8px 10px;
+}
+
+.orb-export-menu-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.orb-export-menu-title {
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--orb-ink);
+}
+
+.orb-export-menu-desc {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--orb-ink-muted);
+}
+
 /* ==================== Signature & Forms Inspector ==================== */
+
+.orb-flex-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.orb-btn-row {
+  display: flex;
+  gap: 6px;
+}
 
 .orb-tabs {
   display: flex;
@@ -1137,6 +1249,9 @@ textarea {
 .orb-sig-sub {
   font-size: 11.5px;
   color: var(--orb-ink-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .orb-sig-row {
@@ -1181,6 +1296,55 @@ textarea {
   resize: vertical;
 }
 
+.orb-form-summary-card {
+  gap: 8px;
+}
+
+.orb-form-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.orb-form-export-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.orb-form-export-stack .orb-btn {
+  width: 100%;
+}
+
+.orb-form-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--orb-border-subtle);
+  flex-wrap: wrap;
+}
+
+.orb-form-filter-wrap {
+  margin-bottom: 10px;
+}
+
+.orb-form-filter-input {
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--orb-radius-sm);
+  border: 1px solid var(--orb-border);
+  background: var(--orb-base);
+  color: var(--orb-ink);
+  font-size: 12px;
+}
+
+.orb-form-filter-input:focus {
+  border-color: var(--orb-accent);
+  outline: none;
+}
+
 .orb-form-list-item {
   display: flex;
   align-items: center;
@@ -1192,6 +1356,32 @@ textarea {
   background: var(--orb-base);
   margin-bottom: 6px;
   font-size: 12.5px;
+  transition: border-color var(--orb-transition), background var(--orb-transition);
+}
+
+.orb-form-list-item.is-active {
+  border-color: var(--orb-accent);
+  background: var(--orb-accent-soft);
+}
+
+.orb-form-item-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.orb-form-item-title {
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.orb-form-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 
 .orb-empty-note {

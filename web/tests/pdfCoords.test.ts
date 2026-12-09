@@ -34,4 +34,28 @@ describe('pdfRectToViewport', () => {
     expect(vp.width).toBe(40);
     expect(vp.height).toBe(100);
   });
+
+  it('handles 180-degree, 270-degree rotations and reversed rect endpoints', () => {
+    const rot180: PdfPageMetrics = {
+      ...letterPage,
+      rotation: 180,
+    };
+    const vp180 = pdfRectToViewport([520, 612, 180, 588], rot180, 1);
+    expect(vp180.left).toBeCloseTo(612 - 520);
+    expect(vp180.top).toBeCloseTo(588);
+    expect(vp180.width).toBeCloseTo(340);
+    expect(vp180.height).toBeCloseTo(24);
+
+    const rot270: PdfPageMetrics = {
+      ...letterPage,
+      width: 792,
+      height: 612,
+      rotation: 270,
+    };
+    const vp270 = pdfRectToViewport([100, 200, 140, 280], rot270, 1);
+    expect(vp270.left).toBeCloseTo(792 - 280);
+    expect(vp270.top).toBeCloseTo(612 - 140);
+    expect(vp270.width).toBeCloseTo(80);
+    expect(vp270.height).toBeCloseTo(40);
+  });
 });

@@ -164,28 +164,50 @@ export type FormFieldType =
   | 'signature'
   | 'button';
 
+export type TextFieldAlign = 'left' | 'center' | 'right';
+
+export interface FormChoiceOption {
+  exportValue: string;
+  label: string;
+}
+
 export type FormFieldValue =
   | { kind: 'text'; value: string }
   | { kind: 'bool'; value: boolean }
   | { kind: 'choice'; value: string }
+  | { kind: 'multiChoice'; value: string[] }
   | { kind: 'none' };
+
+export type PdfExportMode = 'incremental' | 'flattened';
 
 export interface PdfFormField {
   id: string;
   objectId: [number, number];
   parentObjectId?: [number, number] | null;
   name: string;
+  tooltip?: string | null;
   fieldType: FormFieldType;
   pageIndex: number;
   rect: [number, number, number, number];
   value: FormFieldValue;
+  defaultValue: FormFieldValue;
   options: string[];
+  choiceOptions: FormChoiceOption[];
   onState?: string | null;
+  optionLabel?: string | null;
   multiline: boolean;
   password: boolean;
+  comb: boolean;
+  editable: boolean;
+  multiSelect: boolean;
+  mutuallyExclusive: boolean;
+  noToggleToOff: boolean;
   readOnly: boolean;
   required: boolean;
+  hidden: boolean;
   maxLen?: number | null;
+  alignment: TextFieldAlign;
+  fontSize?: number | null;
 }
 
 export interface FormFieldUpdate {

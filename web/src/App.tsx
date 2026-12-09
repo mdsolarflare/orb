@@ -9,7 +9,7 @@ import { EditorTopBar } from './components/EditorTopBar';
 import { InspectorSidebar } from './components/InspectorSidebar';
 import { MarkdownWorkspace } from './components/MarkdownWorkspace';
 import { OutlineSidebar } from './components/OutlineSidebar';
-import { PdfWorkspace } from './components/PdfWorkspace';
+import { PdfWorkspace, type FocusFieldRequest } from './components/PdfWorkspace';
 import { Toolbar, type MarkdownViewMode } from './components/Toolbar';
 import { WelcomeStage } from './components/WelcomeStage';
 import { ThemeProvider, useTheme } from './theme/ThemeProvider';
@@ -20,9 +20,18 @@ import type {
   FormFieldUpdate,
   FormFieldValue,
   OpenedDocument,
+  PdfExportMode,
   SampleDescriptor,
 } from './types';
 import { replaceExtension, triggerBlobDownload } from './utils/download';
+import {
+  buildInitialFormValues,
+  buildPdfExportFilename,
+  cloneFormValue,
+  cloneFormValuesMap,
+  computeDirtyFields,
+  formValuesEqual,
+} from './utils/pdfForms';
 import { orbClient } from './worker/client';
 
 const MAX_UNDO_DEPTH = 60;
@@ -97,6 +106,11 @@ const OrbAppInner: React.FC = () => {
   const reverifyRequestIdRef = useRef(0);
   const pdfEditRevRef = useRef(0);
   const pdfFieldEditRevsRef = useRef<Map<string, number>>(new Map());
+  const pdfInitialFormValuesRef = useRef<Record<string, FormFieldValue>>({});
+  const pdfFormValuesRef = useRef<Record<string, FormFieldValue>>({});
+  const pdfUndoStackRef = useRef<Record<string, FormFieldValue>[]>([]);
+  const pdfRedoStackRef = useRef<Record<string, FormFieldValue>[]>([]);
+  const pdfLastEditMetaRef = useRef<{ fieldName: string; timestamp: number } | null>(null);
   const findActiveIndexRef = useRef(0);
   const markdownDraftRef = useRef('');
   const undoStackRef = useRef<HistoryEntry[]>([]);
@@ -121,6 +135,7 @@ const OrbAppInner: React.FC = () => {
     page: number;
     nonce: number;
   } | null>(null);
+  const [focusFieldRequest, setFocusFieldRequest] = useState<FocusFieldRequest | null>(null);
   const [mdMode, setMdMode] = useState<MarkdownViewMode>('split');
   const [wordEditMode, setWordEditMode] = useState(true);
   const [showFormattingBar, setShowFormattingBar] = useState(true);
@@ -148,6 +163,10 @@ const OrbAppInner: React.FC = () => {
   const [dirtyDoc, setDirtyDoc] = useState(false);
   const [pdfFormValues, setPdfFormValues] = useState<Record<string, FormFieldValue>>({});
   const [pdfDirtyFields, setPdfDirtyFields] = useState<Set<string>>(new Set());
+  const [pdfUndoDepth, setPdfUndoDepth] = useState(0);
+  const [pdfRedoDepth, setPdfRedoDepth] = useState(0);
+  const [pdfHighlightFields, setPdfHighlightFields] = useState(true);
+  const [pdfActiveFieldName, setPdfActiveFieldName] = useState<string | null>(null);
   const [trustedRootsPem, setTrustedRootsPem] = useState<string[]>([]);
   const [exportBusy, setExportBusy] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -157,6 +176,7 @@ const OrbAppInner: React.FC = () => {
   trustedRootsPemRef.current = trustedRootsPem;
   findActiveIndexRef.current = findActiveIndex;
   markdownDraftRef.current = markdownDraft;
+  pdfFormValuesRef.current = pdfFormValues;
   const isDirty = doc?.kind === 'pdf' ? pdfDirtyFields.size > 0 : dirtyDoc;
 
   const clearMarkdownDebounce = useCallback(() => {
@@ -198,6 +218,14 @@ const OrbAppInner: React.FC = () => {
     setRedoStack([]);
   }, []);
 
+  const resetPdfFormHistory = useCallback(() => {
+    pdfUndoStackRef.current = [];
+    pdfRedoStackRef.current = [];
+    pdfLastEditMetaRef.current = null;
+    setPdfUndoDepth(0);
+    setPdfRedoDepth(0);
+  }, []);
+
   const hydrateOpened = useCallback(
     (
       opened: OpenedDocument,
@@ -234,6 +262,7 @@ const OrbAppInner: React.FC = () => {
       setCurrentPage(0);
       setDirtyDoc(false);
       resetHistory();
+      resetPdfFormHistory();
       setFindOpen(false);
       setFindQuery('');
       setFindCaseSensitive(false);
@@ -242,6 +271,9 @@ const OrbAppInner: React.FC = () => {
       setLinkOpen(false);
       setEditorSelection(EMPTY_SELECTION);
       setPdfDirtyFields(new Set());
+      setPdfActiveFieldName(null);
+      setFocusFieldRequest(null);
+      setPdfHighlightFields(true);
 
       if (opened.kind === 'markdown') {
         setMarkdownDraft(opened.rawMarkdown);
@@ -259,10 +291,9 @@ const OrbAppInner: React.FC = () => {
         }
       } else if (opened.kind === 'pdf') {
         setShowOutline(true);
-        const initialForms: Record<string, FormFieldValue> = {};
-        for (const f of opened.inspection.formFields) {
-          initialForms[f.name] = f.value;
-        }
+        const initialForms = buildInitialFormValues(opened.inspection.formFields);
+        pdfInitialFormValuesRef.current = cloneFormValuesMap(initialForms);
+        pdfFormValuesRef.current = initialForms;
         setPdfFormValues(initialForms);
         if (opened.inspection.hasSignatures) {
           setInspectorTab('signatures');
@@ -275,7 +306,7 @@ const OrbAppInner: React.FC = () => {
         }
       }
     },
-    [clearMarkdownDebounce, resetHistory],
+    [clearMarkdownDebounce, resetHistory, resetPdfFormHistory],
   );
 
   const handleNewDocument = useCallback(async () => {
@@ -379,6 +410,12 @@ const OrbAppInner: React.FC = () => {
     setStatusNotice(null);
     setDirtyDoc(false);
     resetHistory();
+    resetPdfFormHistory();
+    pdfInitialFormValuesRef.current = {};
+    pdfFormValuesRef.current = {};
+    setPdfFormValues({});
+    setPdfActiveFieldName(null);
+    setFocusFieldRequest(null);
     setFindOpen(false);
     setFindQuery('');
     setFindCaseSensitive(false);
@@ -386,7 +423,7 @@ const OrbAppInner: React.FC = () => {
     setFindActiveIndex(0);
     setLinkOpen(false);
     setPdfDirtyFields(new Set());
-  }, [clearMarkdownDebounce, confirmDiscardIfDirty, resetHistory]);
+  }, [clearMarkdownDebounce, confirmDiscardIfDirty, resetHistory, resetPdfFormHistory]);
 
   const handleMarkdownChange = (next: string) => {
     setMarkdownDraft(next);
@@ -784,111 +821,231 @@ const OrbAppInner: React.FC = () => {
     [enqueueWordOps, wordEditMode],
   );
 
-  const handlePdfFieldChange = (fieldName: string, value: FormFieldValue) => {
-    pdfEditRevRef.current += 1;
-    pdfFieldEditRevsRef.current.set(fieldName, pdfEditRevRef.current);
-    setPdfFormValues((prev) => ({ ...prev, [fieldName]: value }));
-    setPdfDirtyFields((prev) => {
-      const next = new Set(prev);
-      next.add(fieldName);
-      return next;
-    });
-  };
+  const applyPdfFormSnapshot = useCallback(
+    (nextValues: Record<string, FormFieldValue>, recordUndo: boolean, coalesceField?: string) => {
+      const prevValues = pdfFormValuesRef.current;
+      if (recordUndo) {
+        const now = Date.now();
+        const last = pdfLastEditMetaRef.current;
+        const shouldCoalesce =
+          coalesceField !== undefined &&
+          last !== null &&
+          last.fieldName === coalesceField &&
+          now - last.timestamp < 650 &&
+          pdfUndoStackRef.current.length > 0;
 
-  const handleResetPdfForms = () => {
-    if (!doc || doc.kind !== 'pdf') return;
-    pdfEditRevRef.current += 1;
-    pdfFieldEditRevsRef.current.clear();
-    const restored: Record<string, FormFieldValue> = {};
-    for (const f of doc.inspection.formFields) {
-      restored[f.name] = f.value;
-    }
-    setPdfFormValues(restored);
-    setPdfDirtyFields(new Set());
-  };
+        if (!shouldCoalesce) {
+          const nextUndo = [
+            ...pdfUndoStackRef.current.slice(-(MAX_UNDO_DEPTH - 1)),
+            cloneFormValuesMap(prevValues),
+          ];
+          pdfUndoStackRef.current = nextUndo;
+          setPdfUndoDepth(nextUndo.length);
+        }
+        pdfRedoStackRef.current = [];
+        setPdfRedoDepth(0);
+        pdfLastEditMetaRef.current = coalesceField
+          ? { fieldName: coalesceField, timestamp: now }
+          : null;
+      }
 
-  const handleExportPdf = async () => {
-    if (!doc || doc.kind !== 'pdf' || !rawBytes || exportBusyRef.current) return;
-    const sessionId = docSessionIdRef.current;
-    const reqId = ++exportRequestIdRef.current;
-    const editRevAtStart = pdfEditRevRef.current;
-    const exportFilename = filenameRef.current;
-    exportBusyRef.current = true;
-    setExportBusy(true);
-    setErrorMsg(null);
-    try {
-      const updates: FormFieldUpdate[] = Array.from(pdfDirtyFields).map((fieldName) => ({
-        fieldName,
-        value: pdfFormValues[fieldName] ?? { kind: 'none' },
-      }));
-      const exported =
-        updates.length > 0 ? await orbClient.exportPdfForms(rawBytes, updates) : rawBytes;
-      if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
-      const outName = exportFilename
-        ? replaceExtension(exportFilename, 'filled.pdf')
-        : 'document.filled.pdf';
-      triggerBlobDownload(new Uint8Array(exported), outName, 'application/pdf');
+      pdfEditRevRef.current += 1;
+      const rev = pdfEditRevRef.current;
+      for (const fieldName of Object.keys(nextValues)) {
+        if (!formValuesEqual(prevValues[fieldName], nextValues[fieldName])) {
+          pdfFieldEditRevsRef.current.set(fieldName, rev);
+        }
+      }
 
-      if (updates.length > 0) {
-        rawBytesRef.current = exported;
-        setRawBytes(exported);
-        filenameRef.current = outName;
-        setFilename(outName);
-        const revId = ++reverifyRequestIdRef.current;
-        const inspected = await orbClient.reverifyPdf(
-          exported,
-          outName,
-          trustedRootsPemRef.current,
+      pdfFormValuesRef.current = nextValues;
+      setPdfFormValues(nextValues);
+      setPdfDirtyFields(computeDirtyFields(pdfInitialFormValuesRef.current, nextValues));
+    },
+    [],
+  );
+
+  const handlePdfFieldChange = useCallback(
+    (fieldName: string, value: FormFieldValue) => {
+      const prev = pdfFormValuesRef.current;
+      if (formValuesEqual(prev[fieldName], value)) return;
+      const next = { ...prev, [fieldName]: cloneFormValue(value) };
+      const coalesceKey = value.kind === 'text' ? fieldName : undefined;
+      applyPdfFormSnapshot(next, true, coalesceKey);
+    },
+    [applyPdfFormSnapshot],
+  );
+
+  const handlePdfUndo = useCallback(() => {
+    const stack = pdfUndoStackRef.current;
+    if (stack.length === 0) return;
+    const prevSnapshot = stack[stack.length - 1];
+    const nextUndo = stack.slice(0, -1);
+    const nextRedo = [
+      ...pdfRedoStackRef.current.slice(-(MAX_UNDO_DEPTH - 1)),
+      cloneFormValuesMap(pdfFormValuesRef.current),
+    ];
+    pdfUndoStackRef.current = nextUndo;
+    pdfRedoStackRef.current = nextRedo;
+    pdfLastEditMetaRef.current = null;
+    setPdfUndoDepth(nextUndo.length);
+    setPdfRedoDepth(nextRedo.length);
+    applyPdfFormSnapshot(prevSnapshot, false);
+  }, [applyPdfFormSnapshot]);
+
+  const handlePdfRedo = useCallback(() => {
+    const stack = pdfRedoStackRef.current;
+    if (stack.length === 0) return;
+    const nextSnapshot = stack[stack.length - 1];
+    const nextRedo = stack.slice(0, -1);
+    const nextUndo = [
+      ...pdfUndoStackRef.current.slice(-(MAX_UNDO_DEPTH - 1)),
+      cloneFormValuesMap(pdfFormValuesRef.current),
+    ];
+    pdfUndoStackRef.current = nextUndo;
+    pdfRedoStackRef.current = nextRedo;
+    pdfLastEditMetaRef.current = null;
+    setPdfUndoDepth(nextUndo.length);
+    setPdfRedoDepth(nextRedo.length);
+    applyPdfFormSnapshot(nextSnapshot, false);
+  }, [applyPdfFormSnapshot]);
+
+  const handleRevertPdfField = useCallback(
+    (fieldName: string) => {
+      const baseVal = pdfInitialFormValuesRef.current[fieldName];
+      if (!baseVal) return;
+      const next = {
+        ...pdfFormValuesRef.current,
+        [fieldName]: cloneFormValue(baseVal),
+      };
+      applyPdfFormSnapshot(next, true);
+    },
+    [applyPdfFormSnapshot],
+  );
+
+  const handleResetPdfForms = useCallback(() => {
+    if (docRef.current?.kind !== 'pdf') return;
+    const restored = cloneFormValuesMap(pdfInitialFormValuesRef.current);
+    applyPdfFormSnapshot(restored, true);
+  }, [applyPdfFormSnapshot]);
+
+  const handleFocusPdfField = useCallback((fieldId: string, pageIndex: number) => {
+    setCurrentPage(pageIndex);
+    setFocusFieldRequest({ fieldId, pageIndex, nonce: Date.now() });
+  }, []);
+
+  const handleExportPdf = useCallback(
+    async (exportMode: PdfExportMode = 'incremental') => {
+      const currentDoc = docRef.current;
+      const bytes = rawBytesRef.current;
+      if (!currentDoc || currentDoc.kind !== 'pdf' || !bytes || exportBusyRef.current) return;
+
+      if (exportMode === 'flattened' && currentDoc.inspection.hasSignatures) {
+        const proceed = window.confirm(
+          'Exporting a flattened PDF bakes form values directly into the pages and removes interactive form fields and digital signature verification metadata. Continue?',
         );
+        if (!proceed) return;
+      }
+
+      const sessionId = docSessionIdRef.current;
+      const reqId = ++exportRequestIdRef.current;
+      const editRevAtStart = pdfEditRevRef.current;
+      const exportFilename = filenameRef.current;
+      const currentValues = pdfFormValuesRef.current;
+      const dirtyNow = computeDirtyFields(pdfInitialFormValuesRef.current, currentValues);
+
+      exportBusyRef.current = true;
+      setExportBusy(true);
+      setErrorMsg(null);
+      try {
+        const updates: FormFieldUpdate[] = Array.from(dirtyNow).map((fieldName) => ({
+          fieldName,
+          value: currentValues[fieldName] ?? { kind: 'none' },
+        }));
+
+        if (exportMode === 'flattened') {
+          const flattened = await orbClient.exportPdfFormsFlattened(bytes, updates);
+          if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
+          const outName = buildPdfExportFilename(exportFilename, 'flattened');
+          triggerBlobDownload(new Uint8Array(flattened), outName, 'application/pdf');
+          setStatusNotice(
+            `Exported finalized flattened PDF: ${outName} (form fields baked into pages).`,
+          );
+          return;
+        }
+
+        const exported =
+          updates.length > 0 ? await orbClient.exportPdfForms(bytes, updates) : bytes;
         if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
-        if (reverifyRequestIdRef.current === revId) {
-          const nextDoc: OpenedDocument = { kind: 'pdf', inspection: inspected };
-          docRef.current = nextDoc;
-          setDoc(nextDoc);
-        }
+        const outName = buildPdfExportFilename(exportFilename, 'incremental');
+        triggerBlobDownload(new Uint8Array(exported), outName, 'application/pdf');
 
-        const baseForms: Record<string, FormFieldValue> = {};
-        for (const f of inspected.formFields) {
-          baseForms[f.name] = f.value;
-        }
-        if (pdfEditRevRef.current === editRevAtStart) {
-          pdfFieldEditRevsRef.current.clear();
-          setPdfFormValues(baseForms);
-          setPdfDirtyFields(new Set());
-        } else {
-          // Preserve any form edits made while export/re-verification was in flight
-          const newerDirty = new Set<string>();
-          for (const [fieldName, rev] of pdfFieldEditRevsRef.current.entries()) {
-            if (rev > editRevAtStart) {
-              newerDirty.add(fieldName);
-            } else {
-              pdfFieldEditRevsRef.current.delete(fieldName);
-            }
+        if (updates.length > 0) {
+          rawBytesRef.current = exported;
+          setRawBytes(exported);
+          filenameRef.current = outName;
+          setFilename(outName);
+          const revId = ++reverifyRequestIdRef.current;
+          const inspected = await orbClient.reverifyPdf(
+            exported,
+            outName,
+            trustedRootsPemRef.current,
+          );
+          if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
+          if (reverifyRequestIdRef.current === revId) {
+            const nextDoc: OpenedDocument = { kind: 'pdf', inspection: inspected };
+            docRef.current = nextDoc;
+            setDoc(nextDoc);
           }
-          setPdfFormValues((prev) => {
-            const merged = { ...baseForms };
-            for (const fieldName of newerDirty) {
-              if (fieldName in prev) merged[fieldName] = prev[fieldName];
-            }
-            return merged;
-          });
-          setPdfDirtyFields(newerDirty);
-        }
 
-        setStatusNotice(
-          `Exported ${outName} via PDF incremental update (${updates.length} field(s) saved).`,
-        );
+          const baseForms = buildInitialFormValues(inspected.formFields);
+          pdfInitialFormValuesRef.current = cloneFormValuesMap(baseForms);
+
+          if (pdfEditRevRef.current === editRevAtStart) {
+            pdfFieldEditRevsRef.current.clear();
+            pdfFormValuesRef.current = baseForms;
+            setPdfFormValues(baseForms);
+            setPdfDirtyFields(new Set());
+            resetPdfFormHistory();
+          } else {
+            // Preserve any form edits made while export/re-verification was in flight
+            const newerFields = new Set<string>();
+            for (const [fieldName, rev] of pdfFieldEditRevsRef.current.entries()) {
+              if (rev > editRevAtStart) {
+                newerFields.add(fieldName);
+              } else {
+                pdfFieldEditRevsRef.current.delete(fieldName);
+              }
+            }
+            const merged = cloneFormValuesMap(baseForms);
+            const latest = pdfFormValuesRef.current;
+            for (const fieldName of newerFields) {
+              if (fieldName in latest) {
+                merged[fieldName] = cloneFormValue(latest[fieldName]);
+              }
+            }
+            pdfFormValuesRef.current = merged;
+            setPdfFormValues(merged);
+            setPdfDirtyFields(computeDirtyFields(baseForms, merged));
+          }
+
+          setStatusNotice(
+            `Exported ${outName} via PDF incremental update (${updates.length} field(s) saved).`,
+          );
+        } else {
+          setStatusNotice(`Exported ${outName}`);
+        }
+      } catch (err) {
+        if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (exportRequestIdRef.current === reqId) {
+          exportBusyRef.current = false;
+          setExportBusy(false);
+        }
       }
-    } catch (err) {
-      if (docSessionIdRef.current !== sessionId || exportRequestIdRef.current !== reqId) return;
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (exportRequestIdRef.current === reqId) {
-        exportBusyRef.current = false;
-        setExportBusy(false);
-      }
-    }
-  };
+    },
+    [resetPdfFormHistory],
+  );
 
   const handleExportMarkdown = useCallback(async () => {
     if (exportBusyRef.current) return;
@@ -1005,6 +1162,11 @@ const OrbAppInner: React.FC = () => {
         void handleExportDocx();
         return;
       }
+      if (key === 's' && docRef.current?.kind === 'pdf' && docRef.current.inspection.hasForms) {
+        e.preventDefault();
+        void handleExportPdf('incremental');
+        return;
+      }
       if (key === 'p' && docRef.current?.kind === 'word') {
         e.preventDefault();
         window.print();
@@ -1034,10 +1196,38 @@ const OrbAppInner: React.FC = () => {
           }
         }
       }
+      if (docRef.current?.kind === 'pdf' && docRef.current.inspection.hasForms) {
+        const target = e.target as HTMLElement | null;
+        const inTextInput =
+          target?.tagName === 'TEXTAREA' ||
+          (target?.tagName === 'INPUT' &&
+            !['checkbox', 'radio'].includes((target as HTMLInputElement).type));
+        if (!inTextInput) {
+          if (key === 'z' && !e.shiftKey) {
+            e.preventDefault();
+            handlePdfUndo();
+            return;
+          }
+          if ((key === 'z' && e.shiftKey) || key === 'y') {
+            e.preventDefault();
+            handlePdfRedo();
+            return;
+          }
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleExportDocx, handleNewDocument, handleRedo, handleUndo, wordEditMode]);
+  }, [
+    handleExportDocx,
+    handleExportPdf,
+    handleNewDocument,
+    handlePdfRedo,
+    handlePdfUndo,
+    handleRedo,
+    handleUndo,
+    wordEditMode,
+  ]);
 
   const reverifyWithRoots = async (nextRoots: string[]) => {
     trustedRootsPemRef.current = nextRoots;
@@ -1311,9 +1501,13 @@ const OrbAppInner: React.FC = () => {
                 inspection={doc.inspection}
                 zoom={zoom}
                 jumpToPageRequest={jumpToPageRequest}
+                focusFieldRequest={focusFieldRequest}
                 formValues={pdfFormValues}
                 dirtyFields={pdfDirtyFields}
+                highlightFields={pdfHighlightFields}
+                activeFieldName={pdfActiveFieldName}
                 onFieldChange={handlePdfFieldChange}
+                onActiveFieldChange={setPdfActiveFieldName}
                 onVisiblePageChange={setCurrentPage}
                 onSelectSignature={() => {
                   setInspectorTab('signatures');
@@ -1330,6 +1524,15 @@ const OrbAppInner: React.FC = () => {
               onTabChange={setInspectorTab}
               formValues={pdfFormValues}
               dirtyFields={pdfDirtyFields}
+              activeFieldName={pdfActiveFieldName}
+              highlightFields={pdfHighlightFields}
+              onToggleHighlightFields={() => setPdfHighlightFields((v) => !v)}
+              canUndoForms={pdfUndoDepth > 0}
+              canRedoForms={pdfRedoDepth > 0}
+              onUndoForms={handlePdfUndo}
+              onRedoForms={handlePdfRedo}
+              onRevertField={handleRevertPdfField}
+              onFocusField={handleFocusPdfField}
               trustedRootsPem={trustedRootsPem}
               onAddTrustedRoot={(pem) => {
                 if (!trustedRootsPem.includes(pem)) {

@@ -1,8 +1,9 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useTheme } from '../theme/ThemeProvider';
 import type { ThemeMode } from '../theme/themes';
-import type { DocumentFormat, OpenedDocument } from '../types';
+import type { DocumentFormat, OpenedDocument, PdfExportMode } from '../types';
 import {
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   DownloadIcon,
@@ -40,11 +41,14 @@ interface ToolbarProps {
   onNewDocumentClick?: () => void;
   onOpenFileClick: () => void;
   onGoHome: () => void;
-  onExportPdf?: () => void;
+  onExportPdf?: (mode?: PdfExportMode) => void;
   onExportMarkdown?: () => void;
   onExportDocx?: () => void;
   exportBusy?: boolean;
 }
+
+const isMac =
+  typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform ?? '');
 
 function formatBadgeLabel(doc: OpenedDocument | null): DocumentFormat | null {
   if (!doc) return null;
@@ -77,7 +81,29 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   exportBusy,
 }) => {
   const { mode, setMode } = useTheme();
+  const [pdfExportMenuOpen, setPdfExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
   const format = formatBadgeLabel(doc);
+
+  useEffect(() => {
+    if (!pdfExportMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setPdfExportMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setPdfExportMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [pdfExportMenuOpen]);
 
   const sigSummary =
     doc?.kind === 'pdf' && doc.inspection.signatures.length > 0
@@ -92,6 +118,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
     { value: 'light', label: 'Light theme', icon: <SunIcon /> },
     { value: 'dark', label: 'Dark theme', icon: <MoonIcon /> },
   ];
+
+  const saveShortcut = isMac ? '⌘S' : 'Ctrl+S';
 
   return (
     <header className="orb-toolbar">
@@ -239,17 +267,73 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 
       <div className="orb-toolbar-group right">
         {doc?.kind === 'pdf' && doc.inspection.hasForms && onExportPdf && (
-          <button
-            id="orb-export-pdf-btn"
-            type="button"
-            className={`orb-btn ${dirty ? 'primary' : ''}`}
-            disabled={exportBusy}
-            onClick={onExportPdf}
-            title="Export PDF with form field edits appended as an incremental update"
-          >
-            <DownloadIcon />
-            <span>{dirty ? 'Save Filled PDF' : 'Export PDF'}</span>
-          </button>
+          <div ref={exportMenuRef} className="orb-split-menu">
+            <div className="orb-split-btn">
+              <button
+                id="orb-export-pdf-btn"
+                type="button"
+                className={`orb-btn orb-split-main ${dirty ? 'primary' : ''}`}
+                disabled={exportBusy}
+                onClick={() => onExportPdf('incremental')}
+                title={`Save editable PDF via incremental update (${saveShortcut})`}
+              >
+                <DownloadIcon />
+                <span>{dirty ? 'Save Filled PDF' : 'Export PDF'}</span>
+              </button>
+              <button
+                id="orb-export-pdf-menu-btn"
+                type="button"
+                className={`orb-btn orb-split-caret ${dirty ? 'primary' : ''}`}
+                disabled={exportBusy}
+                aria-haspopup="menu"
+                aria-expanded={pdfExportMenuOpen}
+                aria-label="PDF export options"
+                onClick={() => setPdfExportMenuOpen((v) => !v)}
+              >
+                <ChevronDownIcon size={13} />
+              </button>
+            </div>
+
+            {pdfExportMenuOpen && (
+              <div className="orb-menu-dropdown orb-export-dropdown" role="menu">
+                <button
+                  id="orb-export-pdf-editable-item"
+                  type="button"
+                  role="menuitem"
+                  className="orb-menu-item orb-export-menu-item"
+                  onClick={() => {
+                    setPdfExportMenuOpen(false);
+                    onExportPdf('incremental');
+                  }}
+                >
+                  <div className="orb-export-menu-text">
+                    <span className="orb-export-menu-title">Save Editable PDF</span>
+                    <span className="orb-export-menu-desc">
+                      Incremental update · keeps fields fillable &amp; preserves signatures
+                    </span>
+                  </div>
+                  <kbd className="orb-kbd">{saveShortcut}</kbd>
+                </button>
+                <button
+                  id="orb-export-pdf-flattened-item"
+                  type="button"
+                  role="menuitem"
+                  className="orb-menu-item orb-export-menu-item"
+                  onClick={() => {
+                    setPdfExportMenuOpen(false);
+                    onExportPdf('flattened');
+                  }}
+                >
+                  <div className="orb-export-menu-text">
+                    <span className="orb-export-menu-title">Export Flattened PDF</span>
+                    <span className="orb-export-menu-desc">
+                      Read-only finalized copy · bakes values directly into pages
+                    </span>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
         )}
 
         {doc?.kind === 'markdown' && (

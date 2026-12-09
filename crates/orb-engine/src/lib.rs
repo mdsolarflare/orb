@@ -219,6 +219,21 @@ pub fn export_pdf_forms(
     Ok(orb_pdf::apply_form_updates(raw_pdf, updates)?)
 }
 
+pub fn export_pdf_forms_with_mode(
+    raw_pdf: &[u8],
+    updates: &[FormFieldUpdate],
+    mode: orb_pdf::PdfExportMode,
+) -> Result<Vec<u8>, EngineError> {
+    Ok(orb_pdf::export_pdf_with_mode(raw_pdf, updates, mode)?)
+}
+
+pub fn export_pdf_forms_flattened(
+    raw_pdf: &[u8],
+    updates: &[FormFieldUpdate],
+) -> Result<Vec<u8>, EngineError> {
+    Ok(orb_pdf::flatten_form_pdf(raw_pdf, updates)?)
+}
+
 pub fn reverify_pdf(
     raw_pdf: &[u8],
     filename: Option<&str>,
@@ -619,6 +634,38 @@ mod tests {
                 }
                 DocumentFormat::Pdf => assert!(json.contains("\"formFields\"")),
             }
+        }
+    }
+
+    #[test]
+    fn exports_pdf_forms_incremental_and_flattened_via_engine() {
+        let sample = generate_sample("signed-form-pdf").expect("generate sample");
+        let updates = vec![FormFieldUpdate {
+            field_name: "FullName".into(),
+            value: orb_pdf::FormFieldValue::Text("Margaret Hamilton".into()),
+        }];
+
+        let incremental = export_pdf_forms_with_mode(
+            &sample.bytes,
+            &updates,
+            orb_pdf::PdfExportMode::Incremental,
+        )
+        .expect("incremental export");
+        assert!(incremental.starts_with(&sample.bytes));
+        let opened_inc = open_document(&incremental, Some("filled.pdf"), &[]).expect("reopen inc");
+        let json = serde_json::to_string(&opened_inc).expect("serialize");
+        assert!(json.contains("\"choiceOptions\""));
+        assert!(json.contains("\"alignment\""));
+        assert!(json.contains("Margaret Hamilton"));
+
+        let flattened = export_pdf_forms_flattened(&sample.bytes, &updates).expect("flatten");
+        let opened_flat = open_document(&flattened, Some("flat.pdf"), &[]).expect("reopen flat");
+        match opened_flat {
+            OpenedDocument::Pdf { inspection } => {
+                assert!(!inspection.has_forms);
+                assert!(inspection.form_fields.is_empty());
+            }
+            _ => panic!("expected pdf"),
         }
     }
 }

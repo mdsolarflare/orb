@@ -1,11 +1,23 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import type {
   FormFieldValue,
   OpenedDocument,
-  PdfFormField,
+  PdfExportMode,
   PdfSignatureReport,
 } from '../types';
-import { DownloadIcon, ShieldAlertIcon, ShieldCheckIcon } from './Icons';
+import {
+  formatFormFieldValue,
+  groupLogicalFormFields,
+  isFormValueEmpty,
+  summarizeFormProgress,
+} from '../utils/pdfForms';
+import {
+  DownloadIcon,
+  RedoIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  UndoIcon,
+} from './Icons';
 
 interface InspectorSidebarProps {
   document: OpenedDocument;
@@ -13,12 +25,21 @@ interface InspectorSidebarProps {
   onTabChange: (tab: 'signatures' | 'forms') => void;
   formValues: Record<string, FormFieldValue>;
   dirtyFields: Set<string>;
+  activeFieldName?: string | null;
+  highlightFields?: boolean;
+  onToggleHighlightFields?: () => void;
+  canUndoForms?: boolean;
+  canRedoForms?: boolean;
+  onUndoForms?: () => void;
+  onRedoForms?: () => void;
+  onRevertField?: (fieldName: string) => void;
+  onFocusField?: (fieldId: string, pageIndex: number) => void;
   trustedRootsPem: string[];
   onAddTrustedRoot: (pem: string) => void;
   onClearTrustedRoots: () => void;
   onJumpToPage: (pageIndex: number) => void;
   onResetFormEdits: () => void;
-  onExportPdf: () => void;
+  onExportPdf: (mode?: PdfExportMode) => void;
   exportBusy: boolean;
 }
 
@@ -59,18 +80,21 @@ function trustBadge(sig: PdfSignatureReport): { cls: string; label: string } {
   }
 }
 
-function formatFieldDisplay(val: FormFieldValue | undefined): string {
-  if (!val || val.kind === 'none') return '—';
-  if (val.kind === 'bool') return val.value ? 'Checked' : 'Unchecked';
-  return val.value || 'Empty';
-}
-
 export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
   document: doc,
   activeTab,
   onTabChange,
   formValues,
   dirtyFields,
+  activeFieldName = null,
+  highlightFields = true,
+  onToggleHighlightFields,
+  canUndoForms = false,
+  canRedoForms = false,
+  onUndoForms,
+  onRedoForms,
+  onRevertField,
+  onFocusField,
   trustedRootsPem,
   onAddTrustedRoot,
   onClearTrustedRoots,
@@ -81,6 +105,28 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
 }) => {
   const [pemDraft, setPemDraft] = useState('');
   const [expandedCertId, setExpandedCertId] = useState<string | null>(null);
+  const [fieldFilter, setFieldFilter] = useState('');
+
+  const logicalFields = useMemo(
+    () => (doc.kind === 'pdf' ? groupLogicalFormFields(doc.inspection.formFields) : []),
+    [doc],
+  );
+
+  const summary = useMemo(
+    () => summarizeFormProgress(logicalFields, formValues, dirtyFields),
+    [logicalFields, formValues, dirtyFields],
+  );
+
+  const filteredFields = useMemo(() => {
+    const q = fieldFilter.trim().toLowerCase();
+    if (!q) return logicalFields;
+    return logicalFields.filter(
+      (f) =>
+        f.name.toLowerCase().includes(q) ||
+        f.label.toLowerCase().includes(q) ||
+        f.fieldType.toLowerCase().includes(q),
+    );
+  }, [logicalFields, fieldFilter]);
 
   if (doc.kind !== 'pdf') {
     const diagnostics = doc.ir.metadata.diagnostics;
@@ -126,8 +172,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
     );
   }
 
-  const { signatures, formFields } = doc.inspection;
-  const interactiveFields: PdfFormField[] = formFields.filter((f) => f.fieldType !== 'signature');
+  const { signatures } = doc.inspection;
 
   return (
     <aside className="orb-inspector" aria-label="PDF signatures and forms inspector">
@@ -150,7 +195,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
           className={`orb-tab ${activeTab === 'forms' ? 'is-active' : ''}`}
           onClick={() => onTabChange('forms')}
         >
-          Forms ({interactiveFields.length})
+          Forms ({logicalFields.length})
         </button>
       </div>
 
@@ -229,7 +274,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
 
                     {cert && (
                       <div className="orb-sig-row">
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div className="orb-flex-between">
                           <span className="orb-sig-row-label">X.509 Certificate</span>
                           <button
                             type="button"
@@ -281,7 +326,7 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
                 value={pemDraft}
                 onChange={(e) => setPemDraft(e.target.value)}
               />
-              <div style={{ display: 'flex', gap: '6px' }}>
+              <div className="orb-btn-row">
                 <button
                   id="orb-add-root-btn"
                   type="button"
@@ -310,55 +355,178 @@ export const InspectorSidebar: React.FC<InspectorSidebarProps> = ({
 
         {activeTab === 'forms' && (
           <>
-            {interactiveFields.length === 0 ? (
+            {logicalFields.length === 0 ? (
               <p className="orb-empty-note">No fillable AcroForm fields found in this PDF.</p>
             ) : (
               <>
-                <div style={{ display: 'flex', gap: '6px', marginBottom: '12px' }}>
-                  <button
-                    type="button"
-                    className="orb-btn primary"
-                    style={{ flex: 1 }}
-                    disabled={exportBusy}
-                    onClick={onExportPdf}
-                  >
-                    <DownloadIcon />
-                    Export Filled PDF
-                  </button>
-                  <button
-                    type="button"
-                    className="orb-btn"
-                    disabled={dirtyFields.size === 0}
-                    onClick={onResetFormEdits}
-                  >
-                    Reset
-                  </button>
+                <div className="orb-sig-card orb-form-summary-card">
+                  <div className="orb-flex-between">
+                    <span className="orb-sig-name">Form Progress</span>
+                    <span className="orb-counter">
+                      {summary.filled} / {summary.total} filled
+                    </span>
+                  </div>
+                  <div className="orb-form-badges">
+                    {summary.dirtyCount > 0 && (
+                      <span className="orb-badge warning">{summary.dirtyCount} unsaved</span>
+                    )}
+                    {summary.requiredTotal > 0 && (
+                      <span
+                        className={`orb-badge ${summary.requiredMissing > 0 ? 'warning' : 'positive'}`}
+                      >
+                        {summary.requiredMissing > 0
+                          ? `${summary.requiredMissing} required missing`
+                          : 'All required filled'}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="orb-form-export-stack">
+                    <button
+                      id="orb-inspector-export-editable-btn"
+                      type="button"
+                      className="orb-btn primary"
+                      disabled={exportBusy}
+                      onClick={() => onExportPdf('incremental')}
+                    >
+                      <DownloadIcon />
+                      <span>Save Editable PDF</span>
+                    </button>
+                    <button
+                      id="orb-inspector-export-flattened-btn"
+                      type="button"
+                      className="orb-btn"
+                      disabled={exportBusy}
+                      onClick={() => onExportPdf('flattened')}
+                      title="Bake filled form values into page content so fields are no longer editable"
+                    >
+                      <DownloadIcon />
+                      <span>Export Flattened PDF</span>
+                    </button>
+                  </div>
+
+                  <div className="orb-form-action-bar">
+                    {onUndoForms && (
+                      <button
+                        id="orb-form-undo-btn"
+                        type="button"
+                        className="orb-btn icon-only ghost"
+                        disabled={!canUndoForms}
+                        onClick={onUndoForms}
+                        title="Undo form edit"
+                        aria-label="Undo form edit"
+                      >
+                        <UndoIcon />
+                      </button>
+                    )}
+                    {onRedoForms && (
+                      <button
+                        id="orb-form-redo-btn"
+                        type="button"
+                        className="orb-btn icon-only ghost"
+                        disabled={!canRedoForms}
+                        onClick={onRedoForms}
+                        title="Redo form edit"
+                        aria-label="Redo form edit"
+                      >
+                        <RedoIcon />
+                      </button>
+                    )}
+                    <button
+                      id="orb-form-reset-all-btn"
+                      type="button"
+                      className="orb-btn ghost"
+                      disabled={dirtyFields.size === 0}
+                      onClick={onResetFormEdits}
+                    >
+                      Reset All
+                    </button>
+                    {onToggleHighlightFields && (
+                      <button
+                        id="orb-form-highlight-toggle"
+                        type="button"
+                        className={`orb-btn ghost ${highlightFields ? 'active' : ''}`}
+                        aria-pressed={highlightFields}
+                        onClick={onToggleHighlightFields}
+                        title="Toggle interactive form field highlights"
+                      >
+                        Highlights
+                      </button>
+                    )}
+                  </div>
                 </div>
 
-                {interactiveFields.map((field) => {
-                  const isDirty = dirtyFields.has(field.name);
-                  const val = formValues[field.name] ?? field.value;
-                  return (
-                    <div key={field.id} className="orb-form-list-item">
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span>{field.name}</span>
-                          {isDirty && <span className="orb-badge warning">Edited</span>}
+                {logicalFields.length > 4 && (
+                  <div className="orb-form-filter-wrap">
+                    <input
+                      id="orb-form-field-filter"
+                      type="search"
+                      className="orb-form-filter-input"
+                      placeholder="Filter fields by name or type…"
+                      value={fieldFilter}
+                      onChange={(e) => setFieldFilter(e.target.value)}
+                      aria-label="Filter form fields"
+                    />
+                  </div>
+                )}
+
+                {filteredFields.length === 0 ? (
+                  <p className="orb-empty-note">No fields match &ldquo;{fieldFilter}&rdquo;.</p>
+                ) : (
+                  filteredFields.map((lf) => {
+                    const isDirty = dirtyFields.has(lf.name);
+                    const isActive = activeFieldName === lf.name;
+                    const val = formValues[lf.name] ?? lf.primaryField.value;
+                    const missingReq = lf.required && isFormValueEmpty(val);
+                    const displayVal = formatFormFieldValue(lf.primaryField, val, lf.widgets);
+                    return (
+                      <div
+                        key={lf.name}
+                        className={`orb-form-list-item ${isActive ? 'is-active' : ''}`}
+                      >
+                        <div className="orb-form-item-meta">
+                          <div className="orb-form-item-title">
+                            <span title={lf.name}>{lf.label}</span>
+                            {isDirty && <span className="orb-badge warning">Edited</span>}
+                            {missingReq && <span className="orb-badge danger">Required</span>}
+                            {lf.readOnly && <span className="orb-badge neutral">Read-only</span>}
+                          </div>
+                          <div className="orb-sig-sub">
+                            {lf.fieldType}
+                            {lf.primaryField.comb ? ' (comb)' : ''}
+                            {lf.primaryField.multiSelect ? ' (multi)' : ''} · p.{lf.pageIndex + 1} ·{' '}
+                            {displayVal}
+                          </div>
                         </div>
-                        <div className="orb-sig-sub">
-                          {field.fieldType} · p.{field.pageIndex + 1} · {formatFieldDisplay(val)}
+                        <div className="orb-form-item-actions">
+                          {isDirty && onRevertField && (
+                            <button
+                              type="button"
+                              className="orb-btn ghost"
+                              onClick={() => onRevertField(lf.name)}
+                              title={`Revert ${lf.label}`}
+                            >
+                              Revert
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="orb-btn ghost"
+                            onClick={() => {
+                              if (onFocusField) {
+                                onFocusField(lf.primaryField.id, lf.pageIndex);
+                              } else {
+                                onJumpToPage(lf.pageIndex);
+                              }
+                            }}
+                          >
+                            Go
+                          </button>
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="orb-btn ghost"
-                        onClick={() => onJumpToPage(field.pageIndex)}
-                      >
-                        Go
-                      </button>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </>
             )}
           </>
