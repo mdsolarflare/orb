@@ -7,11 +7,11 @@ use der::{Decode, Encode};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use rsa::pss::{Signature as PssSignature, VerifyingKey as PssVerifyingKey};
 use rsa::PublicKey as RsaPublicKey;
-use rsa::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
+use spki::DecodePublicKey;
 use x509_cert::Certificate;
 
 use crate::forms::PdfPageMetrics;
@@ -869,13 +869,13 @@ fn bytes_to_colon_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use p384::ecdsa::{Signature as P384Sig, SigningKey as P384SigningKey};
-    use p384::pkcs8::EncodePublicKey as P384EncodePublicKey;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
     use rsa::PrivateKey as RsaPrivateKey;
     use rsa::pkcs1v15::SigningKey as RsaPkcs1SigningKey;
     use rsa::pss::SigningKey as RsaPssSigningKey;
     use signature::{RandomizedSigner, SignatureEncoding, Signer};
+    use spki::EncodePublicKey;
 
     #[test]
     fn verifies_p384_rsa_pss_and_rsa_sha1_sha384_paths() {
