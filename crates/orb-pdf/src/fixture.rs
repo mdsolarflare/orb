@@ -10,13 +10,13 @@ use const_oid::ObjectIdentifier;
 use der::asn1::{BitString, OctetString, SetOfVec, UtcTime};
 use der::{Any, Decode, Encode};
 use p256::ecdsa::{DerSignature as P256DerSig, SigningKey as P256SigningKey};
-use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
 use signature::Signer;
-use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use spki::EncodePublicKey;
 use x509_cert::attr::{Attribute, Attributes};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
+use x509_cert::spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
 use x509_cert::time::{Time, Validity};
 use x509_cert::{Certificate, TbsCertificate, Version};
 

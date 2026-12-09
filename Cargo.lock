@@ -841,7 +841,7 @@ dependencies = [
  "sha1",
  "sha2",
  "signature",
- "spki 0.7.3",
+ "spki 0.8.1",
  "thiserror",
  "x509-cert",
 ]
