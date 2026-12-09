@@ -7,18 +7,39 @@ use cms::signed_data::{
     SignerInfos,
 };
 use const_oid::ObjectIdentifier;
-use der::asn1::{BitString, OctetString, SetOfVec, UtcTime};
+use der::asn1::{OctetString, SetOfVec, UtcTime};
 use der::{Any, Decode, Encode};
 use p256::ecdsa::{DerSignature as P256DerSig, SigningKey as P256SigningKey};
-use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
 use signature::Signer;
-use spki::{AlgorithmIdentifierOwned, SubjectPublicKeyInfoOwned};
+use spki::{AlgorithmIdentifierOwned, EncodePublicKey, SubjectPublicKeyInfoOwned};
+use x509_cert::Certificate;
 use x509_cert::attr::{Attribute, Attributes};
+use x509_cert::builder::{Builder, CertificateBuilder, profile::BuilderProfile};
 use x509_cert::name::Name;
 use x509_cert::serial_number::SerialNumber;
 use x509_cert::time::{Time, Validity};
-use x509_cert::{Certificate, TbsCertificate, Version};
+
+struct SelfSignedProfile(Name);
+
+impl BuilderProfile for SelfSignedProfile {
+    fn get_issuer(&self, subject: &Name) -> Name {
+        subject.clone()
+    }
+
+    fn get_subject(&self) -> Name {
+        self.0.clone()
+    }
+
+    fn build_extensions(
+        &self,
+        _spk: spki::SubjectPublicKeyInfoRef<'_>,
+        _issuer_spk: spki::SubjectPublicKeyInfoRef<'_>,
+        _tbs: &x509_cert::TbsCertificate,
+    ) -> x509_cert::builder::Result<Vec<x509_cert::ext::Extension>> {
+        Ok(Vec::new())
+    }
+}
 
 const TEST_P256_KEY_BYTES: [u8; 32] = [
     0x4B, 0x22, 0xA1, 0x7E, 0x19, 0xC4, 0x88, 0x3D, 0x9F, 0x05, 0x6A, 0xE2, 0x14, 0x73, 0xB8,
@@ -111,43 +132,34 @@ fn build_p256_self_signed_cert(signing_key: &P256SigningKey) -> Certificate {
         .expect("SPKI encode");
     let spki = SubjectPublicKeyInfoOwned::try_from(spki_doc.as_bytes()).expect("SPKI parse");
 
-    let sig_alg = AlgorithmIdentifierOwned {
-        oid: ObjectIdentifier::from_str(OID_ECDSA_SHA256).unwrap(),
-        parameters: None,
-    };
-
     let subject = Name::from_str("CN=Orb Archival Signer,O=Orb Document Project,C=US")
         .expect("valid DN");
-    let validity = Validity {
-        not_before: Time::UtcTime(UtcTime::from_unix_duration(std::time::Duration::from_secs(
-            1_735_689_600, // 2025-01-01T00:00:00Z
-        )).unwrap()),
-        not_after: Time::UtcTime(UtcTime::from_unix_duration(std::time::Duration::from_secs(
-            1_893_456_000, // 2030-01-01T00:00:00Z
-        )).unwrap()),
-    };
+    let validity = Validity::new(
+        Time::UtcTime(
+            UtcTime::from_unix_duration(std::time::Duration::from_secs(
+                1_735_689_600, // 2025-01-01T00:00:00Z
+            ))
+            .unwrap(),
+        ),
+        Time::UtcTime(
+            UtcTime::from_unix_duration(std::time::Duration::from_secs(
+                1_893_456_000, // 2030-01-01T00:00:00Z
+            ))
+            .unwrap(),
+        ),
+    );
 
-    let tbs = TbsCertificate {
-        version: Version::V3,
-        serial_number: SerialNumber::new(&[0x01, 0x0A, 0x5B, 0x77, 0x42]).unwrap(),
-        signature: sig_alg.clone(),
-        issuer: subject.clone(),
+    let builder = CertificateBuilder::new(
+        SelfSignedProfile(subject),
+        SerialNumber::new(&[0x01, 0x0A, 0x5B, 0x77, 0x42]).unwrap(),
         validity,
-        subject,
-        subject_public_key_info: spki,
-        issuer_unique_id: None,
-        subject_unique_id: None,
-        extensions: None,
-    };
+        spki,
+    )
+    .expect("valid P-256 certificate builder");
 
-    let tbs_der = tbs.to_der().expect("TBS DER");
-    let sig: P256DerSig = signing_key.sign(&tbs_der);
-
-    Certificate {
-        tbs_certificate: tbs,
-        signature_algorithm: sig_alg,
-        signature: BitString::from_bytes(sig.as_bytes()).unwrap(),
-    }
+    builder
+        .build::<_, P256DerSig>(signing_key)
+        .expect("self-signed P-256 certificate")
 }
 
 fn build_p256_cms_detached(
@@ -198,8 +210,8 @@ fn build_p256_cms_detached(
     let signer_info = SignerInfo {
         version: CmsVersion::V1,
         sid: SignerIdentifier::IssuerAndSerialNumber(cms::cert::IssuerAndSerialNumber {
-            issuer: cert.tbs_certificate.issuer.clone(),
-            serial_number: cert.tbs_certificate.serial_number.clone(),
+            issuer: cert.tbs_certificate().issuer().clone(),
+            serial_number: cert.tbs_certificate().serial_number().clone(),
         }),
         digest_alg: sha256_alg.clone(),
         signed_attrs: Some(signed_attrs),
@@ -680,37 +692,25 @@ mod tests {
         let spki_doc = pub_key.to_public_key_der().unwrap();
         let spki = SubjectPublicKeyInfoOwned::try_from(spki_doc.as_bytes()).unwrap();
 
-        let sig_alg = AlgorithmIdentifierOwned {
-            oid: ObjectIdentifier::from_str("1.2.840.113549.1.1.11").unwrap(), // sha256WithRSAEncryption
-            parameters: Some(Any::null()),
-        };
         let subject = Name::from_str("CN=RSA Test Signer,O=Orb").unwrap();
-        let validity = Validity {
-            not_before: Time::UtcTime(
+        let validity = Validity::new(
+            Time::UtcTime(
                 UtcTime::from_unix_duration(std::time::Duration::from_secs(1_735_689_600)).unwrap(),
             ),
-            not_after: Time::UtcTime(
+            Time::UtcTime(
                 UtcTime::from_unix_duration(std::time::Duration::from_secs(1_893_456_000)).unwrap(),
             ),
-        };
-        let tbs = TbsCertificate {
-            version: Version::V3,
-            serial_number: SerialNumber::new(&[0x09, 0x09]).unwrap(),
-            signature: sig_alg.clone(),
-            issuer: subject.clone(),
+        );
+        let builder = CertificateBuilder::new(
+            SelfSignedProfile(subject),
+            SerialNumber::new(&[0x09, 0x09]).unwrap(),
             validity,
-            subject,
-            subject_public_key_info: spki,
-            issuer_unique_id: None,
-            subject_unique_id: None,
-            extensions: None,
-        };
-        let tbs_sig = signing_key.sign(&tbs.to_der().unwrap());
-        let cert = Certificate {
-            tbs_certificate: tbs,
-            signature_algorithm: sig_alg,
-            signature: BitString::from_bytes(&tbs_sig.to_bytes()).unwrap(),
-        };
+            spki,
+        )
+        .unwrap();
+        let cert = builder
+            .build::<_, rsa::pkcs1v15::Signature>(&signing_key)
+            .unwrap();
 
         let (mut pdf, br_off, contents_off, contents_len) = build_unsigned_pdf_template();
         let b = contents_off - 1;
@@ -765,8 +765,8 @@ mod tests {
         let signer_info = SignerInfo {
             version: CmsVersion::V1,
             sid: SignerIdentifier::IssuerAndSerialNumber(cms::cert::IssuerAndSerialNumber {
-                issuer: cert.tbs_certificate.issuer.clone(),
-                serial_number: cert.tbs_certificate.serial_number.clone(),
+                issuer: cert.tbs_certificate().issuer().clone(),
+                serial_number: cert.tbs_certificate().serial_number().clone(),
             }),
             digest_alg: sha256_alg.clone(),
             signed_attrs: Some(signed_attrs),

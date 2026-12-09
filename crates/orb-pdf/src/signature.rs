@@ -7,11 +7,11 @@ use der::{Decode, Encode};
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use rsa::pss::{Signature as PssSignature, VerifyingKey as PssVerifyingKey};
 use rsa::PublicKey as RsaPublicKey;
-use rsa::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use signature::Verifier;
+use spki::DecodePublicKey;
 use x509_cert::Certificate;
 
 use crate::forms::PdfPageMetrics;
@@ -451,7 +451,11 @@ fn evaluate_signature(
         report.integrity_detail = "No signer X.509 certificate found in CMS SignedData.".into();
         return report;
     };
-    let spki_der = match signer_cert.tbs_certificate.subject_public_key_info.to_der() {
+    let spki_der = match signer_cert
+        .tbs_certificate()
+        .subject_public_key_info()
+        .to_der()
+    {
         Ok(b) => b,
         Err(e) => {
             report.integrity_detail = format!("Failed to encode signer public key: {e}");
@@ -739,33 +743,29 @@ fn find_signer_cert_index(
 ) -> Option<usize> {
     match sid {
         SignerIdentifier::IssuerAndSerialNumber(ias) => certs.iter().position(|(c, _)| {
-            c.tbs_certificate.issuer == ias.issuer
-                && c.tbs_certificate.serial_number == ias.serial_number
+            c.tbs_certificate().issuer() == &ias.issuer
+                && c.tbs_certificate().serial_number() == &ias.serial_number
         }),
         SignerIdentifier::SubjectKeyIdentifier(_) => Some(0),
     }
 }
 
 fn build_cert_info(cert: &Certificate, der_bytes: &[u8]) -> CertificateInfo {
-    let subject = cert.tbs_certificate.subject.to_string();
-    let issuer = cert.tbs_certificate.issuer.to_string();
-    let common_name = extract_rdn_attr(&cert.tbs_certificate.subject, "2.5.4.3");
-    let organization = extract_rdn_attr(&cert.tbs_certificate.subject, "2.5.4.10");
+    let tbs = cert.tbs_certificate();
+    let subject = tbs.subject().to_string();
+    let issuer = tbs.issuer().to_string();
+    let common_name = extract_rdn_attr(tbs.subject(), "2.5.4.3");
+    let organization = extract_rdn_attr(tbs.subject(), "2.5.4.10");
 
-    let serial_hex = bytes_to_hex(cert.tbs_certificate.serial_number.as_bytes());
-    let not_before = cert.tbs_certificate.validity.not_before.to_string();
-    let not_after = cert.tbs_certificate.validity.not_after.to_string();
+    let serial_hex = bytes_to_hex(tbs.serial_number().as_bytes());
+    let not_before = tbs.validity().not_before.to_string();
+    let not_after = tbs.validity().not_after.to_string();
 
     let mut hasher = Sha256::new();
     hasher.update(der_bytes);
     let fp = bytes_to_colon_hex(&hasher.finalize());
 
-    let key_oid = cert
-        .tbs_certificate
-        .subject_public_key_info
-        .algorithm
-        .oid
-        .to_string();
+    let key_oid = tbs.subject_public_key_info().algorithm.oid.to_string();
     let key_algorithm = friendly_oid_name(&key_oid);
 
     let pem = der::pem::encode_string(
@@ -790,21 +790,19 @@ fn build_cert_info(cert: &Certificate, der_bytes: &[u8]) -> CertificateInfo {
 }
 
 fn extract_rdn_attr(name: &x509_cert::name::Name, target_oid: &str) -> Option<String> {
-    for rdn in &name.0 {
-        for atv in rdn.0.iter() {
-            if atv.oid.to_string() == target_oid {
-                if let Ok(bytes) = atv.value.to_der() {
-                    // Strip ASN.1 tag + length for printable/UTF8/IA5 string
-                    if bytes.len() >= 2 {
-                        let len_b = bytes[1];
-                        let start = if (len_b & 0x80) == 0 {
-                            2
-                        } else {
-                            2 + usize::from(len_b & 0x7F)
-                        };
-                        if start <= bytes.len() {
-                            return Some(decode_pdf_text_string(&bytes[start..]));
-                        }
+    for atv in name.iter() {
+        if atv.oid.to_string() == target_oid {
+            if let Ok(bytes) = atv.value.to_der() {
+                // Strip ASN.1 tag + length for printable/UTF8/IA5 string
+                if bytes.len() >= 2 {
+                    let len_b = bytes[1];
+                    let start = if (len_b & 0x80) == 0 {
+                        2
+                    } else {
+                        2 + usize::from(len_b & 0x7F)
+                    };
+                    if start <= bytes.len() {
+                        return Some(decode_pdf_text_string(&bytes[start..]));
                     }
                 }
             }
@@ -869,13 +867,13 @@ fn bytes_to_colon_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use p384::ecdsa::{Signature as P384Sig, SigningKey as P384SigningKey};
-    use p384::pkcs8::EncodePublicKey as P384EncodePublicKey;
     use rand_chacha::ChaCha20Rng;
     use rand_chacha::rand_core::SeedableRng;
     use rsa::PrivateKey as RsaPrivateKey;
     use rsa::pkcs1v15::SigningKey as RsaPkcs1SigningKey;
     use rsa::pss::SigningKey as RsaPssSigningKey;
     use signature::{RandomizedSigner, SignatureEncoding, Signer};
+    use spki::EncodePublicKey;
 
     #[test]
     fn verifies_p384_rsa_pss_and_rsa_sha1_sha384_paths() {
