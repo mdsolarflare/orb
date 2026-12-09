@@ -30,7 +30,7 @@ base64 = "0.23"
 pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.42"
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-cfb = "0.11"
+cfb = "0.17"
 lopdf = { version = "0.47", default-features = false }
 
 # Pure-Rust RustCrypto stack for PDF CMS/PKCS#7 & X.509 signature verification
