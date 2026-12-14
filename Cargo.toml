@@ -31,7 +31,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 quick-xml = "0.42"
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 cfb = "0.17"
-lopdf = { version = "0.47", default-features = false }
+lopdf = { version = "0.48", default-features = false }
 
 # Pure-Rust RustCrypto stack for PDF CMS/PKCS#7 & X.509 signature verification
 # Note: cms is pinned to 0.3.0-rc.2 until stable 0.3.0 is released so the entire
